@@ -855,6 +855,9 @@ pub const Viewer = struct {
         /// OSC 7501; borrows the pane parser buffer. ROOTSHELL-TMUX
         /// (id=viewer-pane-program-status)
         program_status: osc.Command.ProgramStatus.Report,
+        /// The pane title changed in a flush that drew nothing.
+        /// ROOTSHELL (id=nonvisual-output)
+        retitled,
     };
 
     pub const Pane = struct {
@@ -2017,9 +2020,34 @@ pub const Viewer = struct {
                 remaining,
             ) orelse continue;
             defer pane.unlockRenderer(m);
+            // ROOTSHELL (id=nonvisual-output): output that only set the
+            // title, pwd or progress drew nothing, so it skips the wake.
+            // `wakePane` clears the flag, so visual output applied by a path
+            // that did not wake still gets its frame here. A new title sends
+            // the content edge alone: the app refreshes pane titles from it.
+            const output_only = paneFlushIsOutputOnly(pane);
+            const title_before = titleFingerprint(pane.terminal.getTitle());
             self.flushPaneDeferred(actions, pane, kv.key_ptr.*);
             self.panePostApply(actions, pane, kv.key_ptr.*);
+            if (!output_only or pane.stream.handler.visual_output) {
+                wakePane(pane);
+            } else if (titleFingerprint(pane.terminal.getTitle()) != title_before) {
+                pane.postOscEvent(.retitled);
+            }
         }
+    }
+
+    /// True when this flush can only feed staged output through the pane
+    /// stream: no snapshot, no re-fetch, no resize, and the grid already has
+    /// the size tmux reported. ROOTSHELL (id=nonvisual-output)
+    fn paneFlushIsOutputOnly(pane: *const Pane) bool {
+        if (pane.pending_snapshot != null or pane.pending_dropped) return false;
+        if (pane.terminal.cols != pane.grid_size.cols or
+            pane.terminal.rows != pane.grid_size.rows) return false;
+        for (pane.staged.items) |op| {
+            if (op != .output) return false;
+        }
+        return true;
     }
 
     fn nextTmux(
@@ -5352,7 +5380,10 @@ pub const Viewer = struct {
     /// Wake the child surface's renderer (if one is attached) so it redraws
     /// the pane after the viewer has written to its terminal. No-op when no
     /// child is attached (`wake_fn == null`). See `Pane.wake_fn`.
-    fn wakePane(pane: *const Pane) void {
+    fn wakePane(pane: *Pane) void {
+        // ROOTSHELL (id=nonvisual-output): this wake draws everything the
+        // pane stream has applied so far.
+        pane.stream.handler.visual_output = false;
         pane.wake();
     }
 
@@ -5697,8 +5728,8 @@ pub const Viewer = struct {
     }
 
     /// The single side-effect sequence that follows a pane apply: passthrough
-    /// replay, query replies, clipboard, wake. ROOTSHELL-TMUX
-    /// (id=viewer-output-batch)
+    /// replay, query replies, clipboard. The caller wakes the pane.
+    /// ROOTSHELL-TMUX (id=viewer-output-batch)
     fn panePostApply(
         self: *Viewer,
         actions: ?*std.ArrayList(Action),
@@ -5749,8 +5780,6 @@ pub const Viewer = struct {
         // -CC client). With no sink they stay buffered for the next flush that
         // has one, never dropped. ROOTSHELL-TMUX (id=viewer-clipboard)
         if (actions) |a| self.flushPaneClipboard(a, pane);
-
-        wakePane(pane);
     }
 
     /// `write_pty` effect installed on each pane's live stream: buffer one
@@ -13568,6 +13597,133 @@ test "output batch: title set mid-chunk emits one title action at the flush" {
         try testing.expectEqualStrings("batch-title", a.title.name);
     }
     try testing.expectEqual(@as(usize, 1), titles);
+}
+
+// Output that only sets the title is delivered but draws nothing, so the
+// renderer stays asleep. ROOTSHELL (id=nonvisual-output)
+test "output batch: title-only output emits the title without a wake" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+
+    const pane = viewer.panes.get(0).?;
+    var render_mutex: std.Io.Mutex = .init;
+    var wakes: usize = 0;
+    var retitles: usize = 0;
+    const wake_fn = struct {
+        fn wake(ctx: ?*anyopaque) void {
+            const p: *usize = @ptrCast(@alignCast(ctx.?));
+            p.* += 1;
+        }
+    }.wake;
+    const osc_post_fn = struct {
+        fn post(ctx: ?*anyopaque, event: Viewer.PaneOscEvent) void {
+            if (event != .retitled) return;
+            const p: *usize = @ptrCast(@alignCast(ctx.?));
+            p.* += 1;
+        }
+    }.post;
+    pane.attachRenderer(&render_mutex, &wakes, wake_fn, &retitles, osc_post_fn);
+    defer pane.detachRenderer();
+
+    // Visible output wakes, and the wake clears the pending flag.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = "hello" } } });
+    viewer.endBatch();
+    var visible_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&visible_actions, 0);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expect(!pane.stream.handler.visual_output);
+
+    // A new title: one title action and one content edge, no frame.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin\\007",
+    } } });
+    viewer.endBatch();
+    var title_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&title_actions, 0);
+
+    try testing.expectEqual(@as(usize, 0), pane.staged.items.len);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expectEqual(@as(usize, 1), retitles);
+    var titles: usize = 0;
+    for (title_actions.items) |a| {
+        if (a != .title) continue;
+        titles += 1;
+        try testing.expectEqualStrings("spin", a.title.name);
+    }
+    try testing.expectEqual(@as(usize, 1), titles);
+
+    // The same title again changes nothing at all.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin\\007",
+    } } });
+    viewer.endBatch();
+    var repeat_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&repeat_actions, 0);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expectEqual(@as(usize, 1), retitles);
+
+    // A title and visible output in one flush still wakes.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin2\\007 world",
+    } } });
+    viewer.endBatch();
+    var mixed_actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&mixed_actions, 0);
+    try testing.expectEqual(@as(usize, 2), wakes);
+    try testing.expectEqual(@as(usize, 1), retitles);
+}
+
+// A reply path applies staged text and wakes the pane itself. That wake
+// covers the text, so the next title-only flush must not wake again.
+// ROOTSHELL (id=nonvisual-output)
+test "output batch: a wake outside the flush clears the visual flag" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+
+    const pane = viewer.panes.get(0).?;
+    var render_mutex: std.Io.Mutex = .init;
+    var wakes: usize = 0;
+    var dummy_ctx: u8 = 0;
+    const wake_fn = struct {
+        fn wake(ctx: ?*anyopaque) void {
+            const p: *usize = @ptrCast(@alignCast(ctx.?));
+            p.* += 1;
+        }
+    }.wake;
+    const osc_post_fn = struct {
+        fn post(_: ?*anyopaque, _: Viewer.PaneOscEvent) void {}
+    }.post;
+    pane.attachRenderer(&render_mutex, &wakes, wake_fn, &dummy_ctx, osc_post_fn);
+    defer pane.detachRenderer();
+
+    // What `receivedPaneState` does: apply the journal, then wake.
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = "hello" } } });
+    viewer.endBatch();
+    viewer.flushPaneDeferred(null, pane, 0);
+    try testing.expect(pane.stream.handler.visual_output);
+    Viewer.wakePane(pane);
+    try testing.expectEqual(@as(usize, 1), wakes);
+    try testing.expect(!pane.stream.handler.visual_output);
+
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{
+        .pane_id = 0,
+        .data = "\\033]2;spin\\007",
+    } } });
+    viewer.endBatch();
+    var actions: std.ArrayList(Viewer.Action) = .empty;
+    viewer.flushAllDeferredPanes(&actions, 0);
+    try testing.expectEqual(@as(usize, 1), wakes);
 }
 
 // ROOTSHELL-TMUX (id=viewer-output-batch)

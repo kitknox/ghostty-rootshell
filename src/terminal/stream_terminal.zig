@@ -113,6 +113,11 @@ pub const Handler = struct {
     /// do not flag this.
     semantic_failure: bool = false,
 
+    /// ROOTSHELL (id=nonvisual-output): set when an action can change what
+    /// is drawn. The owner clears it; a tmux pane uses it to skip the wake
+    /// for output that only set the title.
+    visual_output: bool = false,
+
     /// Callbacks for certain effects that handlers may have. These
     /// may or may not fully replace internal handling of certain effects,
     /// but they allow for the handler to trigger or query external
@@ -686,6 +691,8 @@ pub const Handler = struct {
         comptime action: Action.Tag,
         value: Action.Value(action),
     ) void {
+        // ROOTSHELL (id=nonvisual-output)
+        if (comptime Action.isVisual(action)) self.visual_output = true;
         self.vtFallible(action, value) catch |err| {
             self.semantic_failure = true;
             log.warn("error handling VT action action={} err={}", .{ action, err });

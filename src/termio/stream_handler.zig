@@ -343,6 +343,11 @@ pub const StreamHandler = struct {
     /// to wake up the termio thread.
     termio_messaged: bool = false,
 
+    /// ROOTSHELL (id=nonvisual-output): set when a parsed action can change
+    /// what is drawn. Termio clears it per chunk, so output that only sets
+    /// the title (a spinner in the tab) never redraws the terminal.
+    visual_output: bool = false,
+
     /// ROOTSHELL-TMUX (id=streamhandler-unlocked-io): true while the current
     /// thread is executing handler/viewer code while HOLDING
     /// `Termio.tmux_mutex` (with or without the renderer mutex). While set,
@@ -1003,6 +1008,8 @@ pub const StreamHandler = struct {
         comptime action: Stream.Action.Tag,
         value: Stream.Action.Value(action),
     ) void {
+        // ROOTSHELL (id=nonvisual-output)
+        if (comptime Stream.Action.isVisual(action)) self.visual_output = true;
         self.vtFallible(action, value) catch |err| {
             log.warn("error handling VT action action={} err={}", .{ action, err });
         };

@@ -336,6 +336,12 @@ fn pwdPath(raw: []const u8) []const u8 {
 fn postOscEvent(ctx: ?*anyopaque, event: terminal.tmux.Viewer.PaneOscEvent) void {
     const io: *termio.Termio = @ptrCast(@alignCast(ctx orelse return));
     const msg: apprt.surface.Message = switch (event) {
+        // ROOTSHELL (id=nonvisual-output): no frame to draw, but the app
+        // still learns the pane changed.
+        .retitled => {
+            io.surface_mailbox.contentChanged();
+            return;
+        },
         .progress => |report| .{ .progress_report = report },
         .program_status => |report| .{
             .program_status = apprt.surface.Message.ProgramStatus.create(io.alloc, report) catch return,

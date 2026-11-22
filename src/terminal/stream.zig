@@ -275,6 +275,20 @@ pub const Action = union(Key) {
     pub const CValue = c_union.CValue;
     pub const cval = c_union.cval;
 
+    /// ROOTSHELL (id=nonvisual-output): false for actions that only message
+    /// the app and leave the screen, cursor and modes alone. Anything not
+    /// listed is treated as visual.
+    pub fn isVisual(comptime tag: Tag) bool {
+        return switch (tag) {
+            .window_title,
+            .report_pwd,
+            .progress_report,
+            .show_desktop_notification,
+            => false,
+            else => true,
+        };
+    }
+
     /// Field types
     pub const Print = struct {
         cp: u21,

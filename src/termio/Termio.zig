@@ -997,26 +997,9 @@ fn processOutputTmuxPrefix(self: *Termio, buf: []const u8) ?[]const u8 {
 
 /// Process output from readdata but the lock is already held.
 fn processOutputLocked(self: *Termio, buf: []const u8) void {
-    // Schedule a render. We can call this first because we have the lock.
-    self.terminal_stream.handler.queueRender() catch unreachable;
-
-    // Whenever a character is typed, we ensure the cursor is in the
-    // non-blink state so it is rendered if visible. If we're under
-    // HEAVY read load, we don't want to send a ton of these so we
-    // use a timer under the covers
-    const now = std.Io.Timestamp.now(global.io(), .awake);
-    cursor_reset: {
-        if (self.last_cursor_reset) |last| {
-            if (last.durationTo(now).toMilliseconds() <= 500) {
-                break :cursor_reset;
-            }
-        }
-
-        self.last_cursor_reset = now;
-        _ = self.renderer_mailbox.push(global.io(), .{
-            .reset_cursor_blink = {},
-        }, .{ .instant = {} });
-    }
+    // ROOTSHELL (id=nonvisual-output): the handler sets this for any action
+    // that can change what is drawn.
+    self.terminal_stream.handler.visual_output = false;
 
     // If we have an inspector, we enter SLOW MODE because we need to
     // process a byte at a time alternating between the inspector handler
@@ -1041,9 +1024,38 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
     // ROOTSHELL (id=termio-output-parsed-bytes)
     _ = self.output_parsed_bytes.fetchAdd(buf.len, .monotonic);
 
-    // Terminal content changed on this exact surface. The surface-level
-    // pending bit makes this O(1) and coalesces bursts before the app drains.
-    self.surface_mailbox.contentChanged();
+    // ROOTSHELL (id=nonvisual-output): a chunk that only set the title, pwd
+    // or progress drew nothing, so skip the frame, the cursor reset and the
+    // content edge. We still hold the lock, so waking the renderer here is
+    // the same as upstream waking it before the parse.
+    if (self.terminal_stream.handler.visual_output or
+        self.renderer_state.inspector != null)
+    {
+        // Schedule a render.
+        self.terminal_stream.handler.queueRender() catch unreachable;
+
+        // Whenever a character is typed, we ensure the cursor is in the
+        // non-blink state so it is rendered if visible. If we're under
+        // HEAVY read load, we don't want to send a ton of these so we
+        // use a timer under the covers
+        const now = std.Io.Timestamp.now(global.io(), .awake);
+        cursor_reset: {
+            if (self.last_cursor_reset) |last| {
+                if (last.durationTo(now).toMilliseconds() <= 500) {
+                    break :cursor_reset;
+                }
+            }
+
+            self.last_cursor_reset = now;
+            _ = self.renderer_mailbox.push(global.io(), .{
+                .reset_cursor_blink = {},
+            }, .{ .instant = {} });
+        }
+
+        // Terminal content changed on this exact surface. The surface-level
+        // pending bit makes this O(1) and coalesces bursts before the app drains.
+        self.surface_mailbox.contentChanged();
+    }
 
     // If our stream handling caused messages to be sent to the mailbox
     // thread, then we need to wake it up so that it processes them.

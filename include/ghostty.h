@@ -1538,6 +1538,32 @@ GHOSTTY_API void ghostty_surface_tmux_force_exit(ghostty_surface_t); // ROOTSHEL
 GHOSTTY_API void ghostty_surface_set_redact(ghostty_surface_t, const char* const*, uintptr_t, uint32_t, uint32_t);
 // ROOTSHELL-REDACT END FROZEN-ABI (id=ghostty-h-set-redact)
 
+// ROOTSHELL-PREDICT BEGIN FROZEN-ABI (id=ghostty-h-prediction)
+// Typing prediction for remote sessions: typed text is drawn before the
+// server echoes it and checked against the screen as output arrives.
+// Display-only; adaptive (shown only on slow echo round trips). Call from
+// the same serial queue that calls ghostty_surface_free.
+typedef enum {
+  GHOSTTY_PREDICTION_OFF = 0,
+  // Server receipt assumed after the measured echo round trip.
+  GHOSTTY_PREDICTION_DEADLINE = 1,
+  // Server receipt reported via ghostty_surface_prediction_ack.
+  GHOSTTY_PREDICTION_ACKED = 2,
+} ghostty_prediction_mode_e;
+GHOSTTY_API void ghostty_surface_set_prediction(ghostty_surface_t, ghostty_prediction_mode_e);
+// Bytes the user typed that the app sent to the session itself (not through
+// ghostty_surface_key). Never paste or terminal replies.
+GHOSTTY_API void ghostty_surface_prediction_input(ghostty_surface_t, const char*, uintptr_t);
+// The server has received all input sent at or before sent_before_ns
+// (CLOCK_UPTIME_RAW nanoseconds). rtt_ns is the receipt's round trip, or 0; it
+// seeds the estimate until an echo is measured.
+GHOSTTY_API void ghostty_surface_prediction_ack(ghostty_surface_t, uint64_t, uint64_t);
+// Call right before sending typed input (either path). Returns whether to
+// request a server receipt for its write; the next noted input is judged by
+// that decision. False on fast links, where timing judges predictions.
+GHOSTTY_API bool ghostty_surface_prediction_begin_input(ghostty_surface_t);
+// ROOTSHELL-PREDICT END FROZEN-ABI (id=ghostty-h-prediction)
+
 GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
 GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,

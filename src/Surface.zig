@@ -158,6 +158,17 @@ io_thr: std.Thread,
 /// Terminal inspector
 inspector: ?*inspectorpkg.Inspector = null,
 
+/// ROOTSHELL-PREDICT (id=surface-prediction-field): typing prediction engine,
+/// created on first use; renderer_state.prediction points at it. Guarded by
+/// renderer_state.mutex. reapply: field, deinit, keyCallback hook, setters.
+prediction: ?*rendererpkg.predict.Engine = null,
+/// Mode is not off. Read and written on the apprt thread only, so the key
+/// path can skip prediction without copying or locking.
+prediction_enabled: bool = false,
+/// Receipt decision for the next noted input, from predictionBeginInput.
+/// Apprt thread only.
+prediction_receipt: bool = false,
+
 /// All our sizing information.
 size: rendererpkg.Size,
 
@@ -958,6 +969,11 @@ pub fn deinit(self: *Surface) void {
 
     // Clean up our render state
     if (self.renderer_state.preedit) |p| self.alloc.free(p.codepoints);
+    // ROOTSHELL-PREDICT (id=surface-prediction-deinit)
+    if (self.prediction) |e| {
+        e.deinit();
+        self.alloc.destroy(e);
+    }
     self.alloc.destroy(self.renderer_state.mutex);
     self.config.deinit();
 
@@ -3110,6 +3126,81 @@ pub fn setBottomInset(self: *Surface, px: f64) !void {
     try self.queueRender();
 }
 
+// ROOTSHELL-PREDICT BEGIN (id=surface-prediction)
+/// Set the typing prediction mode (see renderer/predict.zig). The app picks
+/// the mode per session; `.off` keeps the engine but drops all predictions.
+pub fn setPredictionMode(self: *Surface, mode: rendererpkg.predict.Mode) !void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+
+    const engine = self.prediction orelse engine: {
+        if (mode == .off) return;
+        const e = try self.alloc.create(rendererpkg.predict.Engine);
+        e.* = .init(self.alloc);
+        self.prediction = e;
+        self.renderer_state.prediction = e;
+        break :engine e;
+    };
+    engine.setMode(mode);
+    self.prediction_enabled = mode != .off;
+    try self.queueRender();
+}
+
+/// Bytes the user typed that the app sent to the session itself, bypassing
+/// keyCallback. Never paste or terminal replies. Call before sending them.
+/// Bulk text (a composed message) isn't modeled, keeping the lock short.
+pub fn predictionInput(self: *Surface, data: []const u8) void {
+    if (!self.prediction_enabled or data.len == 0) return;
+    const max_modeled = 64;
+    self.notePrediction(if (data.len > max_modeled) &.{} else data, predictionNow());
+}
+
+/// Empty `data` means input too long to copy: the engine can't model it.
+fn notePrediction(self: *Surface, data: []const u8, now_ns: u64) void {
+    const receipt = self.prediction_receipt;
+    self.prediction_receipt = false;
+    const engine = self.prediction orelse return;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (data.len == 0) {
+        engine.noteUnmodeled();
+        return;
+    }
+    if (engine.noteInput(data, self.renderer_state.terminal, now_ns, receipt)) {
+        self.queueRender() catch {};
+    }
+}
+
+/// The server has received every input noted at or before `sent_before_ns`
+/// (`.awake` clock). `rtt_ns` is the receipt's round trip, or 0.
+pub fn predictionAck(self: *Surface, sent_before_ns: u64, rtt_ns: u64) void {
+    if (!self.prediction_enabled) return;
+    const engine = self.prediction orelse return;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (engine.ack(sent_before_ns, rtt_ns, predictionNow())) {
+        self.queueRender() catch {};
+    }
+}
+
+/// Called right before typed input is sent: decides whether its write
+/// should carry a server receipt request, and records that decision for the
+/// next noted input so the engine judges it the same way. Lock-free.
+pub fn predictionBeginInput(self: *Surface) bool {
+    const engine = self.prediction orelse return false;
+    self.prediction_receipt = self.prediction_enabled and
+        engine.receipts_wanted.load(.monotonic);
+    return self.prediction_receipt;
+}
+
+fn predictionNow() u64 {
+    const now: std.Io.Timestamp = .now(global.io(), .awake);
+    return @intCast(@max(0, now.nanoseconds));
+}
+// ROOTSHELL-PREDICT END (id=surface-prediction)
+
 /// ROOTSHELL: reserve a top inset in framebuffer pixels, e.g. a display's
 /// rounded corner. Applied as extra top padding so the grid starts below it;
 /// the renderer fills the inset with the scrollback rows above the viewport,
@@ -3526,11 +3617,25 @@ pub fn keyCallback(
             return .closed;
         }
 
+        // ROOTSHELL-PREDICT (id=surface-key-predict): copy and stamp the
+        // encoded bytes before queueIo hands them on, so the session's
+        // receipt for this write is never stamped earlier than the input.
+        var predict_buf: [32]u8 = undefined;
+        const predict_len: ?usize = if (self.prediction_enabled and !self.readonly) len: {
+            const bytes = write_req.slice();
+            if (bytes.len > predict_buf.len) break :len 0;
+            @memcpy(predict_buf[0..bytes.len], bytes);
+            break :len bytes.len;
+        } else null;
+        const predict_now = if (predict_len != null) predictionNow() else 0;
+
         self.queueIo(switch (write_req) {
             .small => |v| .{ .write_small = v },
             .stable => |v| .{ .write_stable = v },
             .alloc => |v| .{ .write_alloc = v },
         }, .unlocked);
+
+        if (predict_len) |n| self.notePrediction(predict_buf[0..n], predict_now);
     } else {
         // No valid request means that we didn't encode anything.
         return .ignored;

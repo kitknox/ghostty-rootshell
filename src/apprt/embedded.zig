@@ -2426,6 +2426,51 @@ pub const CAPI = struct {
         };
     }
 
+    // ROOTSHELL-PREDICT BEGIN FROZEN-ABI (id=embedded-prediction)
+    // Typing prediction for remote sessions: typed text is drawn before the
+    // server echoes it and checked against the screen as output arrives
+    // (src/renderer/predict.zig). Display-only. Call all three from the same
+    // serial queue that calls ghostty_surface_free. Keep the signatures
+    // stable. reapply: re-add these exports inside the CAPI struct.
+
+    /// Set the prediction mode: 0 off, 1 deadline (server receipt assumed
+    /// after the measured echo round trip), 2 acked (receipt reported via
+    /// ghostty_surface_prediction_ack). Unknown values turn it off.
+    export fn ghostty_surface_set_prediction(surface: *Surface, mode: c_int) void {
+        const m = std.enums.fromInt(renderer.predict.Mode, mode) orelse .off;
+        surface.core_surface.setPredictionMode(m) catch |err| {
+            log.err("error setting prediction mode err={}", .{err});
+        };
+    }
+
+    /// Bytes the user typed that the app sent to the session itself (not
+    /// through ghostty_surface_key). Never paste or terminal replies.
+    export fn ghostty_surface_prediction_input(
+        surface: *Surface,
+        ptr: [*]const u8,
+        len: usize,
+    ) void {
+        surface.core_surface.predictionInput(ptr[0..len]);
+    }
+
+    /// The server has received all input sent at or before sent_before_ns
+    /// (CLOCK_UPTIME_RAW nanoseconds). rtt_ns is the receipt's round trip,
+    /// or 0; it seeds the estimate until an echo is measured.
+    export fn ghostty_surface_prediction_ack(
+        surface: *Surface,
+        sent_before_ns: u64,
+        rtt_ns: u64,
+    ) void {
+        surface.core_surface.predictionAck(sent_before_ns, rtt_ns);
+    }
+    /// Call right before sending typed input (either path). Returns whether
+    /// to request a server receipt for its write; the next noted input is
+    /// judged by that decision. False on fast links, where timing judges.
+    export fn ghostty_surface_prediction_begin_input(surface: *Surface) bool {
+        return surface.core_surface.predictionBeginInput();
+    }
+    // ROOTSHELL-PREDICT END FROZEN-ABI (id=embedded-prediction)
+
     /// Begin a touch selection-handle drag anchored at the fixed (opposite)
     /// endpoint of the current selection. Subsequent ghostty_surface_mouse_pos
     /// calls extend the selection from that endpoint; a left-button release ends

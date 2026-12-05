@@ -378,6 +378,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// wakeup.
         kitty_animation_next_ms: ?u64 = null,
 
+        /// ROOTSHELL-PREDICT (id=generic-prediction-field): when typing
+        /// prediction next needs a frame without new output (`.awake` ns),
+        /// from the most recent frame update.
+        prediction_next_ns: ?u64 = null,
+
         const HighlightTag = enum(u8) {
             search_match,
             search_match_selected,
@@ -1337,7 +1342,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // updates the deadline is absolute on the animation
             // clock, so a stream of draw wakes recomputing this
             // cannot starve it into the future.
-            const kitty_delay: ?u64 = kitty: {
+            const kitty_frame_delay: ?u64 = kitty: {
                 const next = self.kitty_animation_next_ms orelse break :kitty null;
                 const base = self.kitty_animation_clock orelse break :kitty null;
                 const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -1349,6 +1354,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // overdue frame is picked up on the next wake.
                 break :kitty @max(next -| now_ms, draw_interval_ms);
             };
+
+            // ROOTSHELL-PREDICT (id=generic-prediction-wake): typing
+            // prediction judges pending input on a deadline, which needs
+            // a frame update even when no output arrives.
+            const predict_delay: ?u64 = predict: {
+                const next = self.prediction_next_ns orelse break :predict null;
+                const now: std.Io.Timestamp = .now(global.io(), .awake);
+                const now_ns: u64 = @intCast(@max(0, now.nanoseconds));
+                const delay_ns = next -| now_ns;
+                break :predict @max(
+                    (delay_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms,
+                    1,
+                );
+            };
+            const kitty_delay: ?u64 = if (kitty_frame_delay) |k|
+                (if (predict_delay) |p| @min(k, p) else k)
+            else
+                predict_delay;
 
             // An update wake includes a draw, so it wins ties.
             if (kitty_delay) |k| {
@@ -1848,6 +1871,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 links: terminal.RenderState.CellSet,
                 mouse: renderer.State.Mouse,
                 preedit: ?renderer.State.Preedit,
+                prediction: ?renderer.predict.Overlay,
                 scrollbar: terminal.Scrollbar,
                 overlay_features: []const Overlay.Feature,
                 smooth_scroll_y_px: f64,
@@ -1872,6 +1896,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If we're in a synchronized output state, we pause all rendering.
                 if (state.terminal.modes.get(.synchronized_output)) {
                     log.debug("synchronized output started, skipping render", .{});
+                    // ROOTSHELL-PREDICT (id=generic-prediction-sync): no
+                    // deadline wakes while paused; the resuming update
+                    // recomputes it.
+                    self.prediction_next_ns = null;
                     return;
                 }
 
@@ -1896,6 +1924,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     state.smooth_scroll_y_px = 0;
                     state.smooth_scroll_active = false;
                 }
+
+                // ROOTSHELL-PREDICT (id=generic-prediction-frame): judge
+                // typing predictions against the terminal and build this
+                // frame's overlay. Rows the old or new overlay touch are
+                // re-copied after beginUpdate below.
+                const prediction: renderer.predict.Frame = prediction: {
+                    const engine = state.prediction orelse {
+                        self.prediction_next_ns = null;
+                        break :prediction .{ .overlay = null, .refresh_rows = &.{}, .next_deadline_ns = null };
+                    };
+                    const now: std.Io.Timestamp = .now(global.io(), .awake);
+                    const f = engine.frame(
+                        arena_alloc,
+                        state.terminal,
+                        @intCast(@max(0, now.nanoseconds)),
+                    );
+                    self.prediction_next_ns = f.next_deadline_ns;
+                    break :prediction f;
+                };
 
                 const smooth_scroll_y_px = @max(0, state.smooth_scroll_y_px);
                 const smooth_scroll_active = state.smooth_scroll_active;
@@ -1960,6 +2007,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     above_rows,
                     extra_rows,
                 );
+
+                // ROOTSHELL-PREDICT (id=generic-prediction-refresh): restore
+                // rows the overlay changed from page memory. Overlay rows are
+                // active coordinates, valid only while the viewport is at the
+                // bottom; otherwise the viewport moved and was fully re-copied.
+                if (prediction.refresh_rows.len > 0 and
+                    state.terminal.screens.active.viewportIsBottom())
+                {
+                    const vp_start = self.terminal_state.viewportStart();
+                    const dirties = self.terminal_state.row_data.items(.dirty);
+                    for (prediction.refresh_rows) |y| {
+                        const idx = vp_start + y;
+                        if (idx >= dirties.len or dirties[idx]) continue;
+                        try self.terminal_state.rebuildViewportRow(self.alloc, idx);
+                    }
+                }
 
                 // ROOTSHELL-REDACT: refresh the non-dirty rows of any
                 // partially-dirty soft-wrap chain from page memory so
@@ -2068,6 +2131,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .links = links,
                     .mouse = state.mouse,
                     .preedit = preedit,
+                    .prediction = prediction.overlay,
                     .scrollbar = scrollbar,
                     .overlay_features = overlay_features,
                     .smooth_scroll_y_px = smooth_scroll_y_px,
@@ -2079,6 +2143,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // within it. This must be done before anything reads the
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
+
+            // ROOTSHELL-PREDICT (id=generic-prediction-apply): draw typing
+            // predictions into the row copies. Before redaction so predicted
+            // text is masked like real text.
+            if (critical.prediction) |*p| p.apply(&self.terminal_state);
 
             // ROOTSHELL-REDACT: mask sensitive strings in the freshly
             // copied rows. This runs before the regex link pass below on

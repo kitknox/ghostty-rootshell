@@ -29,6 +29,10 @@ inspector: ?*Inspector = null,
 /// a future exercise.
 preedit: ?Preedit = null,
 
+/// ROOTSHELL-PREDICT (id=state-prediction): typing prediction engine owned by
+/// the Surface, judged and drawn in updateFrame. Null until first enabled.
+prediction: ?*renderer.predict.Engine = null,
+
 /// Mouse state. This only contains state relevant to what renderers
 /// need about the mouse.
 mouse: Mouse = .{},

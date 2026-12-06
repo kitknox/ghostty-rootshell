@@ -2429,7 +2429,7 @@ pub const CAPI = struct {
     // ROOTSHELL-PREDICT BEGIN FROZEN-ABI (id=embedded-prediction)
     // Typing prediction for remote sessions: typed text is drawn before the
     // server echoes it and checked against the screen as output arrives
-    // (src/renderer/predict.zig). Display-only. Call all three from the same
+    // (src/renderer/predict.zig). Display-only. Call all of them from the same
     // serial queue that calls ghostty_surface_free. Keep the signatures
     // stable. reapply: re-add these exports inside the CAPI struct.
 
@@ -2468,6 +2468,15 @@ pub const CAPI = struct {
     /// judged by that decision. False on fast links, where timing judges.
     export fn ghostty_surface_prediction_begin_input(surface: *Surface) bool {
         return surface.core_surface.predictionBeginInput();
+    }
+
+    /// Show predictions once the echo round trip is above show_ms
+    /// milliseconds (60 by default; 0 restores the default). They hide again
+    /// at two thirds of it. Kept across mode changes.
+    export fn ghostty_surface_set_prediction_show_threshold(surface: *Surface, show_ms: u32) void {
+        surface.core_surface.setPredictionShowThreshold(show_ms) catch |err| {
+            log.err("error setting prediction show threshold err={}", .{err});
+        };
     }
     // ROOTSHELL-PREDICT END FROZEN-ABI (id=embedded-prediction)
 

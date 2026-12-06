@@ -169,6 +169,9 @@ prediction_enabled: bool = false,
 /// Receipt decision for the next noted input, from predictionBeginInput.
 /// Apprt thread only.
 prediction_receipt: bool = false,
+/// Echo round trip above which predictions show, kept for an engine that
+/// doesn't exist yet. Apprt thread only.
+prediction_show_ns: u64 = rendererpkg.predict.default_show_ns,
 
 /// All our sizing information.
 size: rendererpkg.Size,
@@ -3138,12 +3141,28 @@ pub fn setPredictionMode(self: *Surface, mode: rendererpkg.predict.Mode) !void {
         if (mode == .off) return;
         const e = try self.alloc.create(rendererpkg.predict.Engine);
         e.* = .init(self.alloc);
+        e.setShowThreshold(self.prediction_show_ns);
         self.prediction = e;
         self.renderer_state.prediction = e;
         break :engine e;
     };
     engine.setMode(mode);
     self.prediction_enabled = mode != .off;
+    try self.queueRender();
+}
+
+/// Show predictions once the echo round trip is above `show_ms`; 0 restores
+/// the default. Lasts across mode changes.
+pub fn setPredictionShowThreshold(self: *Surface, show_ms: u32) !void {
+    self.prediction_show_ns = if (show_ms == 0)
+        rendererpkg.predict.default_show_ns
+    else
+        @as(u64, show_ms) * std.time.ns_per_ms;
+    const engine = self.prediction orelse return;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    engine.setShowThreshold(self.prediction_show_ns);
     try self.queueRender();
 }
 

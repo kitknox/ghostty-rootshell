@@ -62,9 +62,9 @@ const deadline_max_ns = 2000 * ms;
 /// Round trip assumed before the first sample.
 const initial_rtt_ns = 250 * ms;
 
-/// Show predictions above this round trip; hide again at or below the low mark.
-const show_high_ns = 60 * ms;
-const show_low_ns = 40 * ms;
+/// Show predictions above this round trip unless the app sets another
+/// (`Engine.setShowThreshold`); hide again at or below two thirds of it.
+pub const default_show_ns = 60 * ms;
 /// Underline predictions above this round trip; stop at or below the low mark.
 const flag_high_ns = 160 * ms;
 const flag_low_ns = 100 * ms;
@@ -395,6 +395,11 @@ pub const Engine = struct {
     ack_sent_before_ns: u64 = 0,
     ack_received_ns: u64 = 0,
 
+    /// Show predictions above this round trip; hide again at or below the
+    /// low mark.
+    show_high_ns: u64 = default_show_ns,
+    show_low_ns: u64 = showLow(default_show_ns),
+
     srtt_trigger: bool = false,
     flagging: bool = false,
     /// Mirror of `wantsReceipts` for lock-free reads on the input path.
@@ -459,6 +464,20 @@ pub const Engine = struct {
         self.reset();
         self.unmodeled = null;
         self.sent = null;
+    }
+
+    /// Show predictions once the echo round trip is above `show_ns`. A
+    /// stalled echo still shows them whatever the round trip.
+    pub fn setShowThreshold(self: *Engine, show_ns: u64) void {
+        if (self.show_high_ns == show_ns) return;
+        self.show_high_ns = show_ns;
+        self.show_low_ns = showLow(show_ns);
+        self.updateTriggers();
+        self.receipts_wanted.store(self.wantsReceipts(), .monotonic);
+    }
+
+    fn showLow(show_ns: u64) u64 {
+        return show_ns / 3 * 2;
     }
 
     /// Server receipt of everything noted at or before `sent_before_ns`.
@@ -1257,9 +1276,9 @@ pub const Engine = struct {
     /// Display triggers from the round-trip estimate, with hysteresis.
     fn updateTriggers(self: *Engine) void {
         if (self.rtt_sampled or self.rtt_seeded) {
-            if (self.srtt_ns > show_high_ns) {
+            if (self.srtt_ns > self.show_high_ns) {
                 self.srtt_trigger = true;
-            } else if (self.srtt_trigger and self.srtt_ns <= show_low_ns and !self.active()) {
+            } else if (self.srtt_trigger and self.srtt_ns <= self.show_low_ns and !self.active()) {
                 self.srtt_trigger = false;
             }
 
@@ -1674,6 +1693,53 @@ test "predict adaptive display" {
     // A stalled echo shows predictions anyway.
     try testing.expectEqualStrings(" b", try r.row(0, 300 * ms, &buf));
     try testing.expect(r.e.glitch_trigger > 0);
+}
+
+test "predict the round trip that shows predictions can be changed" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    var buf: [10]u8 = undefined;
+
+    // An 80 ms echo is slow by the default mark: typing shows.
+    r.e.sampleRtt(80 * ms);
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 80 * ms, &buf);
+    try testing.expect(r.e.srtt_trigger);
+    _ = r.note("b", 100 * ms);
+    try testing.expectEqualStrings(" b", try r.row(0, 101 * ms, &buf));
+    r.s.nextSlice("b");
+    _ = try r.row(0, 180 * ms, &buf);
+
+    // Raised while "b" is still being settled: nothing changes mid-word.
+    r.e.setShowThreshold(150 * ms);
+    try testing.expect(r.e.srtt_trigger);
+    // Once idle, the same link counts as fast: nothing is drawn.
+    _ = try r.row(0, 1000 * ms, &buf);
+    _ = try r.row(0, 1050 * ms, &buf);
+    try testing.expect(!r.e.srtt_trigger);
+    _ = r.note("c", 1100 * ms);
+    try testing.expectEqualStrings("", try r.row(0, 1101 * ms, &buf));
+    r.s.nextSlice("c");
+    _ = try r.row(0, 1180 * ms, &buf);
+    _ = try r.row(0, 2000 * ms, &buf);
+
+    // Lowered below the round trip, typing shows again, and keeps showing
+    // until the round trip falls to two thirds of the mark.
+    r.e.setShowThreshold(30 * ms);
+    try testing.expect(r.e.srtt_trigger);
+    _ = r.note("d", 2100 * ms);
+    try testing.expectEqualStrings("   d", try r.row(0, 2101 * ms, &buf));
+    r.s.nextSlice("d");
+    _ = try r.row(0, 2180 * ms, &buf);
+    _ = try r.row(0, 3000 * ms, &buf);
+    r.e.srtt_ns = 25 * ms;
+    r.e.updateTriggers();
+    try testing.expect(r.e.srtt_trigger);
+    r.e.srtt_ns = 20 * ms;
+    r.e.updateTriggers();
+    try testing.expect(!r.e.srtt_trigger);
 }
 
 test "predict underline on very slow links" {

@@ -1562,6 +1562,10 @@ GHOSTTY_API void ghostty_surface_prediction_ack(ghostty_surface_t, uint64_t, uin
 // request a server receipt for its write; the next noted input is judged by
 // that decision. False on fast links, where timing judges predictions.
 GHOSTTY_API bool ghostty_surface_prediction_begin_input(ghostty_surface_t);
+// Show predictions once the echo round trip is above show_ms milliseconds (60
+// by default; 0 restores the default). They hide again at two thirds of it.
+// Kept across mode changes.
+GHOSTTY_API void ghostty_surface_set_prediction_show_threshold(ghostty_surface_t, uint32_t);
 // ROOTSHELL-PREDICT END FROZEN-ABI (id=ghostty-h-prediction)
 
 GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);

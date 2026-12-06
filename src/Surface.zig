@@ -160,7 +160,8 @@ inspector: ?*inspectorpkg.Inspector = null,
 
 /// ROOTSHELL-PREDICT (id=surface-prediction-field): typing prediction engine,
 /// created on first use; renderer_state.prediction points at it. Guarded by
-/// renderer_state.mutex. reapply: field, deinit, keyCallback hook, setters.
+/// renderer_state.mutex. reapply: field, deinit, keyCallback hook, setters,
+/// paste hook.
 prediction: ?*rendererpkg.predict.Engine = null,
 /// Mode is not off. Read and written on the apprt thread only, so the key
 /// path can skip prediction without copying or locking.
@@ -3164,7 +3165,7 @@ fn notePrediction(self: *Surface, data: []const u8, now_ns: u64) void {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     if (data.len == 0) {
-        engine.noteUnmodeled();
+        engine.noteUnmodeled(now_ns, receipt);
         return;
     }
     if (engine.noteInput(data, self.renderer_state.terminal, now_ns, receipt)) {
@@ -7620,6 +7621,10 @@ fn completeClipboardPaste(
         self.scrollToBottom() catch |err| {
             log.warn("error scrolling to bottom err={}", .{err});
         };
+
+        // ROOTSHELL-PREDICT (id=surface-paste-predict): pasted text is input
+        // the engine can't model. The renderer mutex is already held.
+        if (self.prediction) |e| e.noteUnmodeled(predictionNow(), false);
 
         break :encode_opts opts;
     };

@@ -1566,6 +1566,15 @@ GHOSTTY_API bool ghostty_surface_prediction_begin_input(ghostty_surface_t);
 // by default; 0 restores the default). They hide again at two thirds of it.
 // Kept across mode changes.
 GHOSTTY_API void ghostty_surface_set_prediction_show_threshold(ghostty_surface_t, uint32_t);
+// Whether keys given to ghostty_surface_key are written to the pty (the
+// default). Off for a surface whose keys the app delivers to the program
+// itself: bindings and typing prediction still see each key.
+GHOSTTY_API void ghostty_surface_set_key_output(ghostty_surface_t, bool);
+// Whether the key last given to ghostty_surface_key was taken by a binding
+// (a consumed press, the release that pairs with one, or an action that
+// closed the surface) and did not go on to the program. Reads no surface.
+// Call right after ghostty_surface_key, on the same thread.
+GHOSTTY_API bool ghostty_last_key_taken_by_binding(void);
 // ROOTSHELL-PREDICT END FROZEN-ABI (id=ghostty-h-prediction)
 
 GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
@@ -1641,6 +1650,22 @@ GHOSTTY_API bool ghostty_surface_scrollback_capture(ghostty_surface_t,
                                                     ghostty_surface_restoration_s*);
 // Bytes written to the surface's pty that the terminal has parsed so far.
 GHOSTTY_API uint64_t ghostty_surface_parsed_bytes(ghostty_surface_t);
+// ROOTSHELL FROZEN-ABI (id=embedded-snapshot-replay): only append fields.
+// Turns a binary terminal snapshot (the GHOSTSNP format) into VT bytes that
+// rebuild that terminal in a fresh surface. `ptr` holds the replay, then any
+// input the snapshot's parser had only partly read; free it with
+// ghostty_surface_free_dump(ptr, len). `consumed` is how much of the source
+// the snapshot took. The surface must be `cols` by `rows` before the bytes are
+// written. False if the source is not one complete snapshot. Needs no surface.
+typedef struct {
+  const char* ptr;
+  uintptr_t len;
+  uintptr_t consumed;
+  uint16_t cols;
+  uint16_t rows;
+} ghostty_snapshot_replay_s;
+GHOSTTY_API bool ghostty_snapshot_replay(const uint8_t*, uintptr_t,
+                                         ghostty_snapshot_replay_s*);
 
 #ifdef __APPLE__
 GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);

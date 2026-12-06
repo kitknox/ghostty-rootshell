@@ -2478,6 +2478,23 @@ pub const CAPI = struct {
             log.err("error setting prediction show threshold err={}", .{err});
         };
     }
+
+    /// Whether keys given to ghostty_surface_key are written to the pty
+    /// (the default). An embedder that delivers each key to the program some
+    /// other way turns this off: bindings, the viewport and selection, and
+    /// typing prediction still see the key, and nothing is written.
+    export fn ghostty_surface_set_key_output(surface: *Surface, enabled: bool) void {
+        surface.core_surface.key_output = enabled;
+    }
+
+    /// Whether the key last given to ghostty_surface_key was taken by a
+    /// binding (a consumed press, the release that pairs with one, or an
+    /// action that closed the surface) and so did not go on to the program.
+    /// It reads no surface, so it holds after a close. Call on the same
+    /// thread, right after ghostty_surface_key.
+    export fn ghostty_last_key_taken_by_binding() bool {
+        return CoreSurface.last_key_taken_by_binding;
+    }
     // ROOTSHELL-PREDICT END FROZEN-ABI (id=embedded-prediction)
 
     /// Begin a touch selection-handle drag anchored at the fixed (opposite)
@@ -3431,6 +3448,51 @@ pub const CAPI = struct {
         return surface.core_surface.io.output_parsed_bytes.load(.monotonic);
     }
     // ROOTSHELL END FROZEN-ABI (id=embedded-restoration-snapshot)
+
+    // ROOTSHELL BEGIN FROZEN-ABI (id=embedded-snapshot-replay)
+    const SnapshotReplay = extern struct {
+        ptr: ?[*]const u8 = null,
+        len: usize = 0,
+        consumed: usize = 0,
+        cols: u16 = 0,
+        rows: u16 = 0,
+    };
+
+    /// Turn a binary terminal snapshot (terminal/snapshot) into VT bytes that
+    /// rebuild that terminal in a fresh surface, for an embedder that is sent
+    /// a terminal in that format and shows it in a surface it feeds itself.
+    /// `ptr` holds the replay followed by any input the snapshot's parser had
+    /// only partly read, so the output that follows the snapshot continues
+    /// from it; free it with ghostty_surface_free_dump(ptr, len). `consumed`
+    /// is how much of the source the snapshot took: the rest belongs to its
+    /// transport. `cols` and `rows` are the grid the surface must have before
+    /// the bytes are written. Returns false, leaving `out` zeroed, if the
+    /// source is not one complete snapshot. Needs no surface; callable from
+    /// any thread.
+    export fn ghostty_snapshot_replay(
+        ptr: [*]const u8,
+        len: usize,
+        out: *SnapshotReplay,
+    ) bool {
+        out.* = .{};
+        const replay = terminal.restoration.replayFromSnapshot(
+            global.alloc(),
+            global.io(),
+            ptr[0..len],
+        ) catch |err| {
+            log.warn("error replaying a snapshot err={}", .{err});
+            return false;
+        };
+        out.* = .{
+            .ptr = replay.bytes.ptr,
+            .len = replay.bytes.len,
+            .consumed = replay.consumed,
+            .cols = replay.cols,
+            .rows = replay.rows,
+        };
+        return true;
+    }
+    // ROOTSHELL END FROZEN-ABI (id=embedded-snapshot-replay)
 
     /// Returns true if the terminal's alternate screen is currently active
     /// (e.g., a TUI app like vim/helix is running). Used by the iOS app to

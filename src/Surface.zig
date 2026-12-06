@@ -166,6 +166,10 @@ prediction: ?*rendererpkg.predict.Engine = null,
 /// Mode is not off. Read and written on the apprt thread only, so the key
 /// path can skip prediction without copying or locking.
 prediction_enabled: bool = false,
+/// ROOTSHELL-PREDICT (id=surface-key-output): false while the embedder
+/// delivers keys itself; keyCallback then encodes without writing. Apprt
+/// thread only.
+key_output: bool = true,
 /// Receipt decision for the next noted input, from predictionBeginInput.
 /// Apprt thread only.
 prediction_receipt: bool = false,
@@ -226,6 +230,14 @@ last_bell_time: ?std.Io.Timestamp = null,
 /// the appropriate action after an input event. For example, key
 /// input can be forwarded to the OS for further processing if it
 /// wasn't handled in any way by Ghostty.
+/// ROOTSHELL-PREDICT (id=surface-key-output): the key last given to
+/// keyCallback, on any surface, was taken by a binding (a consumed press,
+/// the release that pairs with one, or an action that closed the surface)
+/// and did not go on to the terminal. For an embedder that delivers keys
+/// itself and must not deliver those. Not a field: a binding that closes
+/// the surface may free it. Apprt thread only.
+pub var last_key_taken_by_binding: bool = false;
+
 pub const InputEffect = enum {
     /// The input was not handled in any way by Ghostty and should be
     /// forwarded to other subsystems (i.e. the OS) for further
@@ -3518,10 +3530,15 @@ pub fn keyCallback(
     // Handle keybindings first. We need to handle this on all events
     // (press, repeat, release) because a press may perform a binding but
     // a release should not encode if we consumed the press.
+    // ROOTSHELL-PREDICT (id=surface-key-output)
+    last_key_taken_by_binding = false;
     if (try self.maybeHandleBinding(
         event,
         if (insp_ev) |*ev| ev else null,
-    )) |v| return v;
+    )) |v| {
+        last_key_taken_by_binding = true;
+        return v;
+    }
     // If we allow KAM and KAM is enabled then we do nothing.
     if (self.config.vt_kam_allowed) {
         self.renderer_state.mutex.lockUncancelable(global.io());
@@ -3649,11 +3666,17 @@ pub fn keyCallback(
         } else null;
         const predict_now = if (predict_len != null) predictionNow() else 0;
 
-        self.queueIo(switch (write_req) {
-            .small => |v| .{ .write_small = v },
-            .stable => |v| .{ .write_stable = v },
-            .alloc => |v| .{ .write_alloc = v },
-        }, .unlocked);
+        // ROOTSHELL-PREDICT (id=surface-key-output): an embedder that sends
+        // keys itself still gets everything else a typed key does.
+        if (self.key_output) {
+            self.queueIo(switch (write_req) {
+                .small => |v| .{ .write_small = v },
+                .stable => |v| .{ .write_stable = v },
+                .alloc => |v| .{ .write_alloc = v },
+            }, .unlocked);
+        } else {
+            write_req.deinit();
+        }
 
         if (predict_len) |n| self.notePrediction(predict_buf[0..n], predict_now);
     } else {

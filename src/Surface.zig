@@ -3183,6 +3183,10 @@ pub fn setPredictionShowThreshold(self: *Surface, show_ms: u32) !void {
 /// Bulk text (a composed message) isn't modeled, keeping the lock short.
 pub fn predictionInput(self: *Surface, data: []const u8) void {
     if (!self.prediction_enabled or data.len == 0) return;
+    if (self.inputSuppressed()) {
+        self.prediction_receipt = false;
+        return;
+    }
     const max_modeled = 64;
     self.notePrediction(if (data.len > max_modeled) &.{} else data, predictionNow());
 }
@@ -3221,10 +3225,42 @@ pub fn predictionAck(self: *Surface, sent_before_ns: u64, rtt_ns: u64) void {
 /// should carry a server receipt request, and records that decision for the
 /// next noted input so the engine judges it the same way. Lock-free.
 pub fn predictionBeginInput(self: *Surface) bool {
+    if (self.readonly or self.child_exited) {
+        self.prediction_receipt = false;
+        return false;
+    }
     const engine = self.prediction orelse return false;
     self.prediction_receipt = self.prediction_enabled and
         engine.receipts_wanted.load(.monotonic);
     return self.prediction_receipt;
+}
+
+/// Whether keyboard/typed input to the running program is suppressed by
+/// surface state (read-only mode, exited process, or VT Keyboard Action Mode).
+pub fn inputSuppressed(self: *Surface) bool {
+    if (self.readonly or self.child_exited) return true;
+    if (self.config.vt_kam_allowed) {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        if (self.io.terminal.modes.get(.disable_keyboard)) return true;
+    }
+    return false;
+}
+
+pub const PredictionReceiptRing = termio.Pipe.PredictionReceiptRing;
+
+pub fn setResponseReceiptTarget(self: *Surface, target: ?*PredictionReceiptRing) void {
+    switch (self.io.backend) {
+        .pipe => |*p| p.setResponseReceiptTarget(target),
+        else => {},
+    }
+}
+
+fn noteQueuedPredictionReceipt(self: *Surface) void {
+    switch (self.io.backend) {
+        .pipe => |*p| p.noteQueuedPredictionReceipt(),
+        else => {},
+    }
 }
 
 fn predictionNow() u64 {
@@ -3539,11 +3575,19 @@ pub fn keyCallback(
         last_key_taken_by_binding = true;
         return v;
     }
+    if (self.readonly or self.child_exited) {
+        last_key_taken_by_binding = true;
+        self.prediction_receipt = false;
+    }
     // If we allow KAM and KAM is enabled then we do nothing.
     if (self.config.vt_kam_allowed) {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
-        if (self.io.terminal.modes.get(.disable_keyboard)) return .consumed;
+        if (self.io.terminal.modes.get(.disable_keyboard)) {
+            last_key_taken_by_binding = true;
+            self.prediction_receipt = false;
+            return .consumed;
+        }
     }
 
     // If this input event has text, then we hide the mouse if configured.
@@ -3650,6 +3694,8 @@ pub fn keyCallback(
         // move this behavior to the apprt probably.
         if (self.child_exited) {
             write_req.deinit();
+            last_key_taken_by_binding = true;
+            self.prediction_receipt = false;
             self.close();
             return .closed;
         }
@@ -3658,17 +3704,27 @@ pub fn keyCallback(
         // encoded bytes before queueIo hands them on, so the session's
         // receipt for this write is never stamped earlier than the input.
         var predict_buf: [32]u8 = undefined;
-        const predict_len: ?usize = if (self.prediction_enabled and !self.readonly) len: {
+        const predict_len: ?usize = if (self.prediction_enabled and !self.readonly and event.action != .release) len: {
             const bytes = write_req.slice();
+            if (bytes.len == 0) break :len null;
             if (bytes.len > predict_buf.len) break :len 0;
             @memcpy(predict_buf[0..bytes.len], bytes);
             break :len bytes.len;
         } else null;
         const predict_now = if (predict_len != null) predictionNow() else 0;
+        const mark_receipt = self.prediction_receipt and predict_len != null;
 
         // ROOTSHELL-PREDICT (id=surface-key-output): an embedder that sends
         // keys itself still gets everything else a typed key does.
-        if (self.key_output) {
+        if (self.readonly) {
+            last_key_taken_by_binding = true;
+            self.prediction_receipt = false;
+            write_req.deinit();
+        } else if (self.key_output) {
+            if (mark_receipt and self.io.backend == .pipe) {
+                self.noteQueuedPredictionReceipt();
+                self.queueIo(.{ .arm_prediction_receipt = predict_now }, .unlocked);
+            }
             self.queueIo(switch (write_req) {
                 .small => |v| .{ .write_small = v },
                 .stable => |v| .{ .write_stable = v },
@@ -3678,8 +3734,13 @@ pub fn keyCallback(
             write_req.deinit();
         }
 
-        if (predict_len) |n| self.notePrediction(predict_buf[0..n], predict_now);
+        if (predict_len) |n| {
+            self.notePrediction(predict_buf[0..n], predict_now);
+        } else {
+            self.prediction_receipt = false;
+        }
     } else {
+        self.prediction_receipt = false;
         // No valid request means that we didn't encode anything.
         return .ignored;
     }

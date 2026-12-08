@@ -82,7 +82,7 @@ const glitch_repair_min_interval_ns = 150 * ms;
 /// renderer only reads `style` for non-default ids; no page lookup uses it.
 const overlay_style_id = std.math.maxInt(@FieldType(page.Cell, "style_id"));
 
-const max_orig = 4;
+const max_orig = 8;
 
 /// A predicted cell or cursor, sorted by what the real screen says.
 const Validity = enum {
@@ -136,6 +136,7 @@ const CellPrediction = struct {
     }
 
     fn pushOrig(self: *CellPrediction, cp: u21) void {
+        if (self.origContains(cp)) return;
         if (self.orig_len < max_orig) {
             self.orig[self.orig_len] = cp;
             self.orig_len += 1;
@@ -156,6 +157,11 @@ const CursorPrediction = struct {
     epoch: u64,
     noted_ns: u64,
     receipt: bool,
+    /// The real cursor has caught up to this prediction; never draw it again
+    /// if later output or unmodeled input moves the real cursor away.
+    reached: bool = false,
+    /// A later unmodeled input was sent after this cursor was predicted.
+    superseded: bool = false,
 };
 
 const Row = struct {
@@ -176,6 +182,8 @@ const Token = union(enum) {
     execute: u8,
     /// Final byte of a CSI or SS3 sequence with no parameters.
     csi: u8,
+    /// Unmodeled same-line cursor movement (Ctrl-A/B/E/F, Alt-B/F, Home/End, word-arrows).
+    line_nav,
     /// Anything else: escapes, parameterized CSI, invalid UTF-8.
     other,
 };
@@ -184,7 +192,9 @@ const Token = union(enum) {
 /// its own token; state persists across calls like the remote parser's.
 const InputParser = struct {
     state: enum { ground, esc, csi, ss3 } = .ground,
-    csi_plain: bool = true,
+    csi_buf: [12]u8 = undefined,
+    csi_len: u4 = 0,
+    csi_overflow: bool = false,
     utf8: [4]u8 = undefined,
     utf8_len: u3 = 0,
     utf8_need: u3 = 0,
@@ -195,12 +205,17 @@ const InputParser = struct {
             .esc => switch (c) {
                 '[' => {
                     self.state = .csi;
-                    self.csi_plain = true;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
                     return null;
                 },
                 'O' => {
                     self.state = .ss3;
                     return null;
+                },
+                'b', 'f' => {
+                    self.state = .ground;
+                    return .line_nav;
                 },
                 else => {
                     self.state = .ground;
@@ -210,10 +225,18 @@ const InputParser = struct {
             .csi => switch (c) {
                 0x40...0x7e => {
                     self.state = .ground;
-                    return if (self.csi_plain) .{ .csi = c } else .other;
+                    if (self.csi_overflow) return .other;
+                    const params = self.csi_buf[0..self.csi_len];
+                    if (params.len == 0) return .{ .csi = c };
+                    return csiParamToken(params, c);
                 },
                 0x20...0x3f => {
-                    self.csi_plain = false;
+                    if (self.csi_len < self.csi_buf.len) {
+                        self.csi_buf[self.csi_len] = c;
+                        self.csi_len += 1;
+                    } else {
+                        self.csi_overflow = true;
+                    }
                     return null;
                 },
                 else => {
@@ -423,6 +446,16 @@ pub const Engine = struct {
     /// Leftmost column known to hold the user's own input; what's left of it
     /// may be the prompt. Null until the next input anchors it.
     floor: ?Overlay.Pos = null,
+    /// Rightmost column the cursor has reached on this row, bounding what
+    /// insert and delete may shift: text past it (placeholder prompts,
+    /// autosuggestions, right borders) was not typed through and does not shift.
+    high_water: ?Overlay.Pos = null,
+    /// Whether an unmodeled same-line navigation key is moving the cursor on
+    /// the current row, preserving `high_water` when it lands.
+    line_nav: bool = false,
+    /// True when that navigation key is the only unmodeled input in flight, so
+    /// observing its cursor move proves it has already echoed.
+    line_nav_single: bool = false,
 
     /// The latest input the model doesn't account for: something the engine
     /// couldn't model, or input whose predictions were thrown away. Until
@@ -519,7 +552,12 @@ pub const Engine = struct {
         receipt: bool,
     ) bool {
         if (self.mode == .off) return false;
-        self.cull(t, now_ns);
+        const syncing = t.modes.get(.synchronized_output);
+        if (syncing) {
+            self.checkGrid(t);
+        } else {
+            self.cull(t, now_ns);
+        }
         self.note_receipt = self.mode == .acked and receipt;
 
         // A known password prompt never shows typed text.
@@ -528,15 +566,36 @@ pub const Engine = struct {
             return false;
         }
 
-        const real = t.screens.active.cursor;
+        if (syncing and !self.active() and self.idle_cursor == null) {
+            self.sent = .{ .noted_ns = now_ns, .receipt = self.note_receipt };
+            self.becomeUnmodeled(now_ns, false);
+            return false;
+        }
+
+        const real_cur = t.screens.active.cursor;
+        const real: Overlay.Pos = if (syncing)
+            (self.idle_cursor orelse .{ .x = real_cur.x, .y = real_cur.y })
+        else
+            .{ .x = real_cur.x, .y = real_cur.y };
         const was_idle = !self.active();
         if (was_idle) {
             // Input away from where the engine went idle (a click into
             // another field) earns no trust from earlier confirmations.
             const moved = if (self.idle_cursor) |p| p.x != real.x or p.y != real.y else true;
+            const keep_hw = self.line_nav;
+            const single_nav = self.line_nav_single;
             if (moved) {
+                self.line_nav = false;
+                self.line_nav_single = false;
+                const same_row = if (self.high_water) |hw| hw.y == real.y else false;
+                if (keep_hw and single_nav and same_row) {
+                    self.unmodeled = null;
+                }
                 self.becomeTentative();
                 self.floor = null;
+                if (!keep_hw or !same_row) {
+                    self.high_water = null;
+                }
             }
             // The server left the cursor short of the floor: it starts over.
             if (self.floor) |f| {
@@ -546,12 +605,16 @@ pub const Engine = struct {
             // one is compared against now.
             self.idle_cursor = .{ .x = real.x, .y = real.y };
             self.span = .{ .y = real.y, .lo = real.x, .hi = real.x };
-        } else if (self.span) |sp| {
-            // The cursor went somewhere typing can't explain, e.g. the
-            // application switched fields with input still unechoed.
-            if (real.y != sp.y or real.x < sp.lo or real.x > sp.hi) {
-                self.reset();
-                self.span = .{ .y = real.y, .lo = real.x, .hi = real.x };
+            self.observeCursor(.{ .x = real.x, .y = real.y });
+        } else if (!syncing) {
+            if (self.span) |sp| {
+                // The cursor went somewhere typing can't explain, e.g. the
+                // application switched fields with input still unechoed.
+                if (real.y != sp.y or real.x < sp.lo or real.x > sp.hi) {
+                    self.reset();
+                    self.span = .{ .y = real.y, .lo = real.x, .hi = real.x };
+                    self.observeCursor(.{ .x = real.x, .y = real.y });
+                }
             }
         }
 
@@ -587,7 +650,7 @@ pub const Engine = struct {
         if (self.mode == .off) return;
         self.note_receipt = self.mode == .acked and receipt;
         self.sent = .{ .noted_ns = now_ns, .receipt = self.note_receipt };
-        self.becomeUnmodeled(now_ns);
+        self.becomeUnmodeled(now_ns, false);
     }
 
     /// Judge predictions against the screen, then build this frame's
@@ -668,21 +731,24 @@ pub const Engine = struct {
 
         switch (tok) {
             .print => |cp| {
-                try self.initCursor(t, now_ns);
                 if (unicode.codepointWidth(cp) != 1) {
-                    self.becomeUnmodeled(now_ns);
+                    try self.initCursor(t, now_ns);
+                    self.becomeUnmodeled(now_ns, false);
                     return;
                 }
                 try self.predictPrint(cp, t, now_ns);
             },
             .backspace => {
-                try self.initCursor(t, now_ns);
                 try self.predictBackspace(t, now_ns);
             },
             .execute => |c| {
-                self.becomeUnmodeled(now_ns);
+                const is_nav = c == 0x01 or c == 0x02 or c == 0x05 or c == 0x06;
+                self.becomeUnmodeled(now_ns, is_nav);
                 // The line ends; the next one starts where input resumes.
-                if (c == '\r' or c == '\n' or c == 0x03) self.floor = null;
+                if (c == '\r' or c == '\n' or c == 0x03) {
+                    self.floor = null;
+                    self.high_water = null;
+                }
                 if (c == '\r') try self.newlineCarriageReturn(t, now_ns);
             },
             .csi => |final| switch (final) {
@@ -693,6 +759,8 @@ pub const Engine = struct {
                         cur.x += 1;
                         cur.noted_ns = now_ns;
                         cur.receipt = self.note_receipt;
+                        cur.reached = false;
+                        cur.superseded = false;
                     }
                 },
                 'D' => {
@@ -702,11 +770,15 @@ pub const Engine = struct {
                         cur.x -= 1;
                         cur.noted_ns = now_ns;
                         cur.receipt = self.note_receipt;
+                        cur.reached = false;
+                        cur.superseded = false;
                     }
                 },
-                else => self.becomeUnmodeled(now_ns),
+                'H', 'F' => self.becomeUnmodeled(now_ns, true),
+                else => self.becomeUnmodeled(now_ns, false),
             },
-            .other => self.becomeUnmodeled(now_ns),
+            .line_nav => self.becomeUnmodeled(now_ns, true),
+            .other => self.becomeUnmodeled(now_ns, false),
         }
     }
 
@@ -718,19 +790,51 @@ pub const Engine = struct {
         now_ns: u64,
     ) Allocator.Error!void {
         const cols = t.cols;
-        const cur_x = self.cursor().x;
-        const cur_y = self.cursor().y;
+        const pos = self.predictedPos(t);
+        const cur_x = pos.x;
+        const cur_y = pos.y;
+        if (cur_x >= cols or cur_y >= t.rows) {
+            self.becomeTentative();
+            return;
+        }
         const row = try self.getOrMakeRow(cur_y, cols);
         const actual = rowCells(t, cur_y);
 
-        // The last column wraps differently per application.
-        if (cur_x + 1 >= cols) self.becomeTentative();
+        // Right to left so each cell reads its left neighbor's old state.
+        // Blank past the row's content stays blank, and unvisited text past
+        // high_water (placeholder prompts, autosuggestions, right borders)
+        // is left alone rather than shifted right.
+        const limit: usize = if (self.high_water) |hw|
+            (if (hw.y == cur_y) hw.x else cur_x)
+        else
+            cur_x;
+        const cur_cp: u21 = if (row.cells[cur_x].active and !row.cells[cur_x].unknown)
+            row.cells[cur_x].replacement
+        else
+            actualAt(actual, cur_x);
+
+        // The last column wraps differently per application, and non-blank
+        // text past high_water that differs from the typed key may either
+        // erase (placeholder/autosuggestion) or shift (unvisited suffix) until
+        // echoed. Matching ghost text (e.g. autosuggestions) keeps the epoch.
+        if (cur_x + 1 >= cols) {
+            self.becomeTentative();
+        } else if (!t.modes.get(.synchronized_output) and
+            cur_x >= limit and !isBlank(cur_cp) and !sameText(cp, cur_cp) and
+            self.prediction_epoch <= self.confirmed_epoch)
+        {
+            self.becomeTentative();
+        }
+        try self.initCursor(t, now_ns);
         const epoch = self.prediction_epoch;
         const adrift = self.unmodeledPending(now_ns);
 
-        // Right to left so each cell reads its left neighbor's old state.
-        // Blank past the row's content stays blank: shift only what's there.
-        var i: usize = if (occupiedEnd(row, actual, cur_x)) |end| @min(cols - 1, end + 1) else cur_x;
+        var i: usize = if (occupiedEnd(row, actual, cur_x, limit)) |end| @min(cols - 1, end + 1) else cur_x;
+        if (i > cur_x) {
+            if (self.high_water) |*hw| {
+                if (hw.y == cur_y and hw.x < cols) hw.x += 1;
+            }
+        }
         while (i > cur_x) : (i -= 1) {
             const prev = row.cells[i - 1];
             const cell = &row.cells[i];
@@ -767,13 +871,17 @@ pub const Engine = struct {
         const cur = self.cursor();
         cur.noted_ns = now_ns;
         cur.receipt = self.note_receipt;
+        cur.reached = false;
+        cur.superseded = false;
         if (cur.x + 1 < cols) {
             cur.x += 1;
+            self.observeCursor(.{ .x = cur.x, .y = cur.y });
         } else {
             self.becomeTentative();
             try self.newlineCarriageReturn(t, now_ns);
             // The row below is all input, wherever the line began.
             self.floor = null;
+            self.high_water = null;
         }
     }
 
@@ -784,24 +892,41 @@ pub const Engine = struct {
         now_ns: u64,
     ) Allocator.Error!void {
         const cols = t.cols;
+        const pos = self.predictedPos(t);
+        if (pos.x == 0) return;
+        const actual = rowCells(t, pos.y);
+        // The shell marked this cell as prompt (OSC 133;B separates input from
+        // prompt): backspace won't delete it, so don't predict that it does.
+        // Shells that only emit 133;A tag typed text as .prompt too; the input
+        // floor guards their prompt instead.
+        if (t.screens.active.cursor.semantic_content == .input) {
+            if (actual) |a| if (pos.x - 1 < a.len and a[pos.x - 1].semantic_content == .prompt) {
+                self.becomeTentative();
+                try self.initCursor(t, now_ns);
+                return;
+            };
+        }
+        try self.initCursor(t, now_ns);
         const cur = self.cursor();
-        if (cur.x == 0) return;
-        const actual = rowCells(t, cur.y);
-        // The shell marked this cell as prompt (OSC 133): backspace won't
-        // delete it, so don't predict that it does.
-        if (actual) |a| if (cur.x - 1 < a.len and a[cur.x - 1].semantic_content == .prompt) {
-            self.becomeTentative();
-            return;
-        };
         cur.x -= 1;
         cur.noted_ns = now_ns;
         cur.receipt = self.note_receipt;
+        cur.reached = false;
+        cur.superseded = false;
         const start = cur.x;
         const row = try self.getOrMakeRow(cur.y, cols);
 
+        const limit: usize = if (self.high_water) |hw|
+            (if (hw.y == cur.y) @max(hw.x, start + 1) else start + 1)
+        else
+            start + 1;
+        if (self.high_water) |*hw| {
+            if (hw.y == cur.y and hw.x > start) hw.x -= 1;
+        }
+
         // Left to right so each cell reads its right neighbor's old state.
-        // Blank past the row's content stays blank: shift only what's there.
-        const end = occupiedEnd(row, actual, start) orelse return;
+        // Blank past the visited input stays blank: shift only what's there.
+        const end = occupiedEnd(row, actual, start, limit) orelse return;
         const adrift = self.unmodeledPending(now_ns);
         var i: usize = start;
         while (i <= end) : (i += 1) {
@@ -814,7 +939,9 @@ pub const Engine = struct {
             cell.confirms = i == start;
             cell.adrift = adrift;
             cell.pushOrig(actualAt(actual, i));
-            if (i + 1 < cols) {
+            if (i + 1 >= cols) {
+                cell.unknown = true;
+            } else if (i + 1 < limit) {
                 const next = row.cells[i + 1];
                 if (next.active) {
                     cell.unknown = next.unknown;
@@ -824,7 +951,8 @@ pub const Engine = struct {
                     cell.replacement = actualAt(actual, i + 1);
                 }
             } else {
-                cell.unknown = true;
+                cell.unknown = false;
+                cell.replacement = 0;
             }
         }
     }
@@ -837,6 +965,10 @@ pub const Engine = struct {
         try self.initCursor(t, now_ns);
         const cur = self.cursor();
         cur.x = 0;
+        cur.noted_ns = now_ns;
+        cur.receipt = self.note_receipt;
+        cur.reached = false;
+        cur.superseded = false;
         // On the last row the screen scrolls; what lands there (a new prompt,
         // a multi-line one) can't be predicted, so only the cursor moves.
         if (cur.y + 1 < t.rows) cur.y += 1;
@@ -848,7 +980,7 @@ pub const Engine = struct {
         now_ns: u64,
     ) Allocator.Error!void {
         if (self.cursors.items.len == 0) {
-            const c = t.screens.active.cursor;
+            const c = self.restingCursor(t);
             try self.cursors.append(self.alloc, .{
                 .x = c.x,
                 .y = c.y,
@@ -872,14 +1004,21 @@ pub const Engine = struct {
         return &self.cursors.items[self.cursors.items.len - 1];
     }
 
+    fn restingCursor(self: *const Engine, t: *const terminal.Terminal) Overlay.Pos {
+        if (t.modes.get(.synchronized_output)) {
+            if (self.idle_cursor) |idle| return idle;
+        }
+        const c = t.screens.active.cursor;
+        return .{ .x = c.x, .y = c.y };
+    }
+
     /// Where the next keystroke lands: the predicted cursor, else the real one.
     fn predictedPos(self: *const Engine, t: *const terminal.Terminal) Overlay.Pos {
         if (self.cursors.items.len > 0) {
             const c = self.cursors.items[self.cursors.items.len - 1];
             return .{ .x = c.x, .y = c.y };
         }
-        const c = t.screens.active.cursor;
-        return .{ .x = c.x, .y = c.y };
+        return self.restingCursor(t);
     }
 
     /// Whether a delete or move left from here leaves the user's own input.
@@ -902,14 +1041,34 @@ pub const Engine = struct {
         return &self.rows.items[self.rows.items.len - 1];
     }
 
+    fn observeCursor(self: *Engine, pos: Overlay.Pos) void {
+        if (self.high_water) |*hw| {
+            if (hw.y == pos.y) {
+                hw.x = @max(hw.x, pos.x);
+                return;
+            }
+        }
+        self.high_water = pos;
+    }
+
     fn becomeTentative(self: *Engine) void {
         self.prediction_epoch += 1;
     }
 
     /// Input the engine can't model was sent: a new epoch, and its echo is
     /// yet to come.
-    fn becomeUnmodeled(self: *Engine, now_ns: u64) void {
+    fn becomeUnmodeled(self: *Engine, now_ns: u64, keep_high_water: bool) void {
+        const had_unmodeled = self.unmodeledPending(now_ns);
         self.becomeTentative();
+        for (self.cursors.items) |*c| c.superseded = true;
+        if (keep_high_water) {
+            self.line_nav = true;
+            self.line_nav_single = !had_unmodeled;
+        } else {
+            self.line_nav = false;
+            self.line_nav_single = false;
+            self.high_water = null;
+        }
         self.unmodeled = .{ .noted_ns = now_ns, .receipt = self.note_receipt };
     }
 
@@ -925,6 +1084,9 @@ pub const Engine = struct {
         self.clearRows();
         self.cursors.clearRetainingCapacity();
         self.floor = null;
+        self.high_water = null;
+        self.line_nav = false;
+        self.line_nav_single = false;
         if (self.sent) |s| self.unmodeled = s;
         self.becomeTentative();
     }
@@ -948,22 +1110,31 @@ pub const Engine = struct {
             } else i += 1;
         }
 
-        const c = t.screens.active.cursor;
-        try self.cursors.append(self.alloc, .{
-            .x = c.x,
-            .y = c.y,
-            .epoch = self.prediction_epoch,
-            .noted_ns = now_ns,
-            .receipt = false,
-        });
-
+        var any_cells = false;
         for (self.rows.items) |row| {
             for (row.cells) |*cell| {
                 if (cell.active and cell.epoch >= epoch) cell.reset();
+                if (cell.active) any_cells = true;
             }
         }
 
+        if (any_cells) {
+            const c = t.screens.active.cursor;
+            try self.cursors.append(self.alloc, .{
+                .x = c.x,
+                .y = c.y,
+                .epoch = self.prediction_epoch,
+                .noted_ns = now_ns,
+                .receipt = false,
+            });
+        } else {
+            self.cursors.clearRetainingCapacity();
+        }
+
         self.floor = null;
+        self.high_water = null;
+        self.line_nav = false;
+        self.line_nav_single = false;
         if (self.sent) |s| self.unmodeled = s;
         self.becomeTentative();
     }
@@ -998,10 +1169,12 @@ pub const Engine = struct {
         self.updateTriggers();
 
         // One round-trip sample per pass: a burst confirmed together is one echo.
-        // Defers run in reverse: publish receipts_wanted after the sample.
-        defer self.receipts_wanted.store(self.wantsReceipts(), .monotonic);
         var echo_age: ?u64 = null;
-        defer if (echo_age) |age| self.sampleRtt(age);
+        defer {
+            if (echo_age) |age| self.sampleRtt(age);
+            self.updateTriggers();
+            self.receipts_wanted.store(self.wantsReceipts(), .monotonic);
+        }
         self.checkGhosts(t, now_ns, &echo_age);
 
         // Echo comes in typing order: while the screen contradicts an older
@@ -1086,6 +1259,34 @@ pub const Engine = struct {
             i += 1;
         }
 
+        // Unmodeled input (e.g. Ctrl-W, Option-Delete) that already moved the
+        // real cursor outside the modeled span supersedes any pending predictions.
+        if (was_active and self.unmodeled != null) {
+            if (self.span) |sp| {
+                const real = t.screens.active.cursor;
+                if (real.y != sp.y or real.x < sp.lo or real.x > sp.hi) {
+                    self.reset();
+                    self.idle_cursor = .{ .x = real.x, .y = real.y };
+                    return;
+                }
+            }
+        }
+
+        const real_cur = t.screens.active.cursor;
+        i = 0;
+        while (i < self.cursors.items.len) {
+            const c = &self.cursors.items[i];
+            if (!self.hasPendingCellsUpTo(t, c.epoch) and
+                real_cur.x == c.x and real_cur.y == c.y)
+            {
+                c.reached = true;
+            }
+            const has_newer = i + 1 < self.cursors.items.len or c.superseded;
+            if (has_newer and self.cursorOvertaken(i, t)) {
+                _ = self.cursors.orderedRemove(i);
+            } else i += 1;
+        }
+
         if (self.cursors.items.len > 0 and
             self.cursorValidity(self.cursor().*, t, now_ns) == .incorrect)
         {
@@ -1151,6 +1352,54 @@ pub const Engine = struct {
         return older;
     }
 
+    fn hasPendingCellsUpTo(
+        self: *const Engine,
+        t: *const terminal.Terminal,
+        epoch: u64,
+    ) bool {
+        for (self.rows.items) |row| {
+            if (row.y >= t.rows) continue;
+            const actual = rowCells(t, row.y);
+            for (row.cells, 0..) |cell, x| {
+                if (!cell.active or cell.unknown or cell.epoch > epoch) continue;
+                if (!sameText(actualAt(actual, x), cell.replacement)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn cursorOvertaken(
+        self: *const Engine,
+        idx: usize,
+        t: *const terminal.Terminal,
+    ) bool {
+        const c = self.cursors.items[idx];
+        if (c.reached) return true;
+        if (self.hasPendingCellsUpTo(t, c.epoch)) return false;
+        const real = t.screens.active.cursor;
+        if (real.y > c.y) return true;
+        if (real.y < c.y) return false;
+        for (self.cursors.items[idx + 1 ..]) |later| {
+            if (real.x == later.x and real.y == later.y) return true;
+        }
+        if (idx + 1 < self.cursors.items.len) {
+            const last = self.cursors.items[self.cursors.items.len - 1];
+            if (last.y == c.y) {
+                const crossed_left = if (self.idle_cursor) |idle|
+                    idle.y == c.y and idle.x >= c.x and real.x < c.x
+                else
+                    false;
+                const crossed_right = if (self.idle_cursor) |idle|
+                    idle.y == c.y and idle.x <= c.x and real.x > c.x
+                else
+                    false;
+                if (last.x < c.x and (real.x <= last.x or crossed_left)) return true;
+                if (last.x > c.x and (real.x >= last.x or crossed_right)) return true;
+            }
+        }
+        return false;
+    }
+
     fn cellValidity(
         self: *const Engine,
         cell: *const CellPrediction,
@@ -1162,16 +1411,23 @@ pub const Engine = struct {
 
         if (!self.lateAcked(cell.noted_ns, cell.receipt, now_ns)) {
             // Early credit: the predicted text appeared where it wasn't. A
-            // cell adrift waits: what appeared may not be its own echo.
-            if (!cell.adrift and !cell.unknown and !isBlank(cell.replacement) and
+            // cell adrift waits: what appeared may not be its own echo. A
+            // newly blanked cell retires early without confirming an epoch.
+            if (!cell.adrift and !cell.unknown and
                 sameText(cur, cell.replacement) and
-                !cell.origContains(cell.replacement)) return .correct;
+                !cell.origContains(cell.replacement))
+            {
+                return if (isBlank(cell.replacement)) .correct_no_credit else .correct;
+            }
             return .pending;
         }
 
-        if (cell.unknown or isBlank(cell.replacement)) return .correct_no_credit;
+        if (cell.unknown) return .correct_no_credit;
         if (sameText(cur, cell.replacement)) {
-            return if (cell.origContains(cell.replacement)) .correct_no_credit else .correct;
+            return if (isBlank(cell.replacement) or cell.origContains(cell.replacement))
+                .correct_no_credit
+            else
+                .correct;
         }
         return .incorrect;
     }
@@ -1265,8 +1521,9 @@ pub const Engine = struct {
     }
 
     fn deadlineNs(self: *const Engine) u64 {
+        const margin = @max(2 * self.rttvar_ns, self.srtt_ns);
         const est = std.math.clamp(
-            self.srtt_ns + 2 * self.rttvar_ns,
+            self.srtt_ns + margin,
             deadline_min_ns,
             deadline_max_ns,
         );
@@ -1318,6 +1575,7 @@ pub const Engine = struct {
 
         var pos: ?Overlay.Pos = null;
         for (self.cursors.items) |c| {
+            if (c.reached) continue;
             if (c.epoch > self.confirmed_epoch) continue;
             if (c.x >= t.cols or c.y >= t.rows) continue;
             pos = .{ .x = c.x, .y = c.y };
@@ -1391,9 +1649,51 @@ fn sameText(a: u21, b: u21) bool {
     return a == b;
 }
 
-/// The last column at or after `from` holding text, real or predicted.
-fn occupiedEnd(row: *const Row, actual: ?[]const page.Cell, from: usize) ?usize {
-    var x = row.cells.len;
+/// Recognizes parameterized CSI sequences for Kitty keys and same-line navigation.
+fn csiParamToken(params: []const u8, final: u8) Token {
+    switch (final) {
+        'u' => {
+            if (std.mem.eql(u8, params, "127") or
+                std.mem.eql(u8, params, "127;1:1") or
+                std.mem.eql(u8, params, "127;1:2")) return .backspace;
+            if (std.mem.eql(u8, params, "13") or
+                std.mem.eql(u8, params, "13;1:1") or
+                std.mem.eql(u8, params, "13;1:2")) return .{ .execute = '\r' };
+            if (isKittyNavKey(params, "97;5") or
+                isKittyNavKey(params, "98;5") or
+                isKittyNavKey(params, "101;5") or
+                isKittyNavKey(params, "102;5") or
+                isKittyNavKey(params, "98;3") or
+                isKittyNavKey(params, "102;3")) return .line_nav;
+        },
+        'C', 'D' => {
+            if (std.mem.eql(u8, params, "1;1") or
+                std.mem.eql(u8, params, "1;1:1") or
+                std.mem.eql(u8, params, "1;1:2")) return .{ .csi = final };
+            return .line_nav;
+        },
+        'H', 'F' => return .line_nav,
+        '~' => {
+            if (std.mem.eql(u8, params, "1") or std.mem.startsWith(u8, params, "1;") or
+                std.mem.eql(u8, params, "4") or std.mem.startsWith(u8, params, "4;") or
+                std.mem.eql(u8, params, "7") or std.mem.startsWith(u8, params, "7;") or
+                std.mem.eql(u8, params, "8") or std.mem.startsWith(u8, params, "8;")) return .line_nav;
+        },
+        else => {},
+    }
+    return .other;
+}
+
+fn isKittyNavKey(params: []const u8, prefix: []const u8) bool {
+    if (std.mem.eql(u8, params, prefix)) return true;
+    if (!std.mem.startsWith(u8, params, prefix)) return false;
+    const rest = params[prefix.len..];
+    return std.mem.eql(u8, rest, ":1") or std.mem.eql(u8, rest, ":2");
+}
+
+/// The last column in `from..limit` holding text, real or predicted.
+fn occupiedEnd(row: *const Row, actual: ?[]const page.Cell, from: usize, limit: usize) ?usize {
+    var x = @min(row.cells.len, limit);
     while (x > from) {
         x -= 1;
         const cell = row.cells[x];
@@ -2644,4 +2944,315 @@ test "predict keys behind unconfirmable ones wait until those are judged" {
     r.s.nextSlice("ab");
     try testing.expectEqualStrings("", try r.row(0, t1 + 910 * ms, &buf));
     try testing.expect(!r.drawsLeftOf(10, t1 + 910 * ms, 3000 * ms));
+}
+
+test "predict backspace deletes input when shell sends OSC 133;A without 133;B" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    // Prompt marked with 133;A only: typed input inherits .prompt too.
+    r.s.nextSlice("\x1b]133;A\x07$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 20 * ms, &buf);
+    try testing.expect(r.e.srtt_trigger);
+
+    // Backspace predicts both the erase and the cursor move immediately,
+    // without leaving a stale cursor at column 3 once the echo lands.
+    _ = r.note("\x7f", 40 * ms);
+    try testing.expectEqualStrings("  .", try r.row(0, 41 * ms, &buf));
+    try testing.expectEqual(@as(u16, 2), r.frame(41 * ms).overlay.?.cursor.?.x);
+
+    r.s.nextSlice("\x08\x1b[K");
+    try testing.expect(r.frame(60 * ms).overlay == null);
+
+    // A second backspace stops at the floor.
+    _ = r.note("\x7f", 80 * ms);
+    try testing.expect(!r.drawsLeftOf(2, 81 * ms, 500 * ms));
+}
+
+test "predict overtaken cursor does not pin cursor right of echoed deletes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ git", "x");
+    const t1 = TestRig.settled_ns + ms;
+
+    // First delete crosses typed "x"; the next two are tentative past the floor.
+    _ = r.note("\x7f\x7f\x7f", t1);
+    try testing.expectEqual(@as(u16, 5), r.frame(t1 + ms).overlay.?.cursor.?.x);
+
+    // Once the server echoes all three deletes, the confirmed cursor at 5
+    // retires immediately instead of pinning the cursor until the deadline.
+    r.s.nextSlice("\x08\x08\x08\x1b[K");
+    try testing.expect(r.frame(t1 + 20 * ms).overlay == null);
+    try testing.expectEqualStrings("", try r.row(0, t1 + 20 * ms, &buf));
+}
+
+test "predict unmodeled word-erase retires an already-reached cursor" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("ab", 0);
+    r.s.nextSlice("ab");
+    _ = try r.row(0, 20 * ms, &buf);
+
+    // Ctrl-W erases the word while the confirmed cursor is still within its
+    // deadline window; the overlay cursor must not snap back to column 4.
+    _ = r.note("\x17", 30 * ms);
+    r.s.nextSlice("\x08\x08\x1b[K");
+    try testing.expect(r.frame(50 * ms).overlay == null);
+}
+
+test "predict placeholder text and right borders are not shifted" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    // Placeholder prompt text after the cursor, plus a right border at col 9.
+    r.s.nextSlice("> Ask... |\x1b[1;3H");
+    _ = r.note("T", 0);
+    _ = r.note("h", 10 * ms);
+
+    // The server erases the placeholder on the first key, keeping the border.
+    r.s.nextSlice("T      |\x1b[1;4H");
+    try testing.expectEqualStrings("   h", try r.row(0, 20 * ms, &buf));
+
+    r.s.nextSlice("h");
+    try testing.expectEqualStrings("", try r.row(0, 30 * ms, &buf));
+    try testing.expect(r.frame(30 * ms).overlay == null);
+
+    // Deleting "h" does not pull the right border at column 9 left.
+    _ = r.note("\x7f", 40 * ms);
+    try testing.expectEqualStrings("   .", try r.row(0, 41 * ms, &buf));
+    r.s.nextSlice("\x08 \x08");
+
+    // Deleting "T" makes the app redraw placeholder text at column 2:
+    // the non-blank cell contradicts the blank prediction once settled,
+    // and typing again still never shifts the placeholder.
+    _ = r.note("\x7f", 60 * ms);
+    r.s.nextSlice("\x08Ask... |\x1b[1;3H");
+    _ = try r.row(0, 300 * ms, &buf);
+    _ = r.note("X", 310 * ms);
+    try testing.expectEqualStrings("", try r.row(0, 311 * ms, &buf));
+    r.s.nextSlice("X      |\x1b[1;4H");
+    try testing.expectEqualStrings("", try r.row(0, 330 * ms, &buf));
+}
+
+test "predict kitty keyboard backspace and arrows are modeled" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+    const t1 = TestRig.settled_ns + ms;
+
+    // Kitty report-events left arrow and report-all backspace + repeat.
+    _ = r.note("\x1b[1;1:1D\x1b[127u", t1);
+    try testing.expectEqualStrings("  b.", try r.row(0, t1 + ms, &buf));
+    try testing.expectEqual(@as(u16, 2), r.frame(t1 + ms).overlay.?.cursor.?.x);
+
+    _ = r.note("\x1b[1;1:2C\x1b[127;1:2u", t1 + 5 * ms);
+    try testing.expectEqualStrings("  ..", try r.row(0, t1 + 6 * ms, &buf));
+    try testing.expectEqual(@as(u16, 2), r.frame(t1 + 6 * ms).overlay.?.cursor.?.x);
+}
+
+test "predict enter keeps its predicted next-row cursor across frames before echo" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ls");
+    _ = r.note("\r", 0);
+    // Frame before \r\n echoes: real cursor is still on row 0, predicted cursor
+    // must remain on row 1 so type-ahead lands on row 1 rather than row 0.
+    _ = r.frame(ms);
+    try testing.expectEqual(@as(usize, 1), r.e.cursors.items.len);
+    try testing.expectEqual(@as(u16, 1), r.e.cursor().y);
+    try testing.expectEqual(@as(u16, 0), r.e.cursor().x);
+
+    _ = r.note("x", 5 * ms);
+    try testing.expectEqual(@as(u16, 1), r.e.cursor().y);
+    try testing.expectEqual(@as(u16, 1), r.e.cursor().x);
+    try testing.expectEqualStrings("", try r.row(0, 6 * ms, &buf));
+}
+
+test "predict mid-line insert after Ctrl-A shifts suffix instead of hiding it" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("abcd", 0);
+    r.s.nextSlice("abcd");
+    _ = try r.row(0, 20 * ms, &buf);
+    _ = try r.row(0, 200 * ms, &buf);
+
+    // Move to beginning of input with Ctrl-A and insert X.
+    _ = r.note("\x01", 210 * ms);
+    r.s.nextSlice("\x1b[1;3H");
+    _ = r.note("X", 230 * ms);
+    r.s.nextSlice("Xabcd\x1b[1;4H");
+    _ = try r.row(0, 250 * ms, &buf);
+
+    // Typing Y now shifts abcd right ("  XYabcd") rather than overwriting a ("   Y").
+    _ = r.note("Y", 260 * ms);
+    try testing.expectEqualStrings("   Yabcd", try r.row(0, 261 * ms, &buf));
+    try testing.expectEqual(@as(u16, 4), r.frame(261 * ms).overlay.?.cursor.?.x);
+}
+
+test "predict mid-line insert into unvisited text stays tentative" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    // Pre-existing line with cursor already placed at the start of "abcd".
+    r.s.nextSlice("$ abcd\x1b[1;3H");
+    _ = r.note("X", 0);
+    r.s.nextSlice("Xabcd\x1b[1;4H");
+    _ = try r.row(0, 20 * ms, &buf);
+
+    // The suffix "abcd" was never visited, so typing Y stays hidden instead
+    // of briefly displaying "XYbcd".
+    _ = r.note("Y", 30 * ms);
+    try testing.expectEqualStrings("", try r.row(0, 31 * ms, &buf));
+}
+
+test "predict keypress mid synchronized output does not reset active overlay" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 20 * ms, &buf);
+
+    // "bc" is in flight while the TUI starts a synchronized redraw and parks
+    // the cursor on row 2 (e.g. redrawing a status bar).
+    _ = r.note("bc", 30 * ms);
+    try testing.expectEqualStrings("   bc", try r.row(0, 31 * ms, &buf));
+
+    r.s.nextSlice("\x1b[?2026h\x1b[3;1Hstatus");
+    // Pressing "d" mid-sync must continue from the predicted cursor at (5, 0)
+    // instead of resetting against the transient status-bar cursor at (6, 2).
+    _ = r.note("d", 35 * ms);
+
+    // The TUI finishes its synchronized frame, echoing "b" and restoring the cursor.
+    r.s.nextSlice("\x1b[1;4Hb\x1b[?2026l");
+    try testing.expectEqualStrings("    cd", try r.row(0, 50 * ms, &buf));
+    try testing.expectEqual(@as(u16, 6), r.frame(50 * ms).overlay.?.cursor.?.x);
+}
+
+test "predict keypress from idle mid synchronized output anchors at idle cursor" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 20 * ms, &buf);
+    _ = try r.row(0, 300 * ms, &buf);
+    try testing.expect(!r.e.active());
+
+    // App begins a synchronized spinner update on row 2; user types "b" mid-frame.
+    r.s.nextSlice("\x1b[?2026h\x1b[3;1Hspin");
+    _ = r.note("b", 310 * ms);
+    r.s.nextSlice("\x1b[1;4H\x1b[?2026l");
+
+    try testing.expectEqualStrings("   b", try r.row(0, 315 * ms, &buf));
+    try testing.expectEqual(@as(u16, 4), r.frame(315 * ms).overlay.?.cursor.?.x);
+}
+
+test "predict steady link tolerates single-packet retransmit jitter without backward jump" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 80 * ms, &buf);
+    // Settle rttvar near zero on a steady 80 ms link.
+    for (0..16) |_| r.e.sampleRtt(80 * ms);
+    try testing.expect(r.e.rttvar_ns < 2 * ms);
+
+    const t: u64 = 500 * ms;
+    _ = try r.row(0, t - ms, &buf);
+
+    // Type "xy"; a single UDP retransmit delays the echo to ~2x RTT (170 ms).
+    // The overlay must stay up rather than resetting at 135 ms and jumping back.
+    _ = r.note("xy", t);
+    try testing.expectEqualStrings("   xy", try r.row(0, t + 150 * ms, &buf));
+    try testing.expectEqual(@as(u16, 5), r.frame(t + 150 * ms).overlay.?.cursor.?.x);
+
+    r.s.nextSlice("xy");
+    try testing.expectEqualStrings("", try r.row(0, t + 170 * ms, &buf));
+    try testing.expect(r.frame(t + 170 * ms).overlay == null);
+}
+
+test "predict typing through matching autosuggestions keeps cursor advancing" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    // Type "g"; shell echoes "g" plus ghost suggestion "it" and restores cursor to col 3.
+    r.s.nextSlice("$ ");
+    _ = r.note("g", 0);
+    r.s.nextSlice("git\x1b[2D");
+    _ = try r.row(0, 20 * ms, &buf);
+
+    // Typing "it" matches the ghost text at cols 3..4; cursor prediction must
+    // stay in the confirmed epoch and advance immediately to col 5.
+    _ = r.note("it", 30 * ms);
+    try testing.expectEqual(@as(u16, 5), r.frame(31 * ms).overlay.?.cursor.?.x);
+}
+
+test "predict repeated backspace and retype on same cell retires promptly on echo" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 20 * ms, &buf);
+
+    // Edit column 3 multiple times before echo: b, Backspace, c, Backspace, d.
+    _ = r.note("b\x7fc\x7fd", 30 * ms);
+    try testing.expectEqualStrings("   d", try r.row(0, 31 * ms, &buf));
+    try testing.expect(!r.e.rows.items[0].cells[3].orig_overflow);
+
+    r.s.nextSlice("b\x08 \x08c\x08 \x08d");
+    try testing.expectEqualStrings("", try r.row(0, 50 * ms, &buf));
+    try testing.expect(r.frame(50 * ms).overlay == null);
 }

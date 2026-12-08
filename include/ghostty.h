@@ -1571,10 +1571,25 @@ GHOSTTY_API void ghostty_surface_set_prediction_show_threshold(ghostty_surface_t
 // itself: bindings and typing prediction still see each key.
 GHOSTTY_API void ghostty_surface_set_key_output(ghostty_surface_t, bool);
 // Whether the key last given to ghostty_surface_key was taken by a binding
-// (a consumed press, the release that pairs with one, or an action that
-// closed the surface) and did not go on to the program. Reads no surface.
+// or suppressed by surface state (read-only mode, VT Keyboard Action Mode, or
+// an exited process) and did not go on to the program. Reads no surface.
 // Call right after ghostty_surface_key, on the same thread.
 GHOSTTY_API bool ghostty_last_key_taken_by_binding(void);
+// Whether keyboard/typed input to the running program is currently suppressed
+// on this surface (read-only mode, VT Keyboard Action Mode, or exited process).
+GHOSTTY_API bool ghostty_surface_input_suppressed(ghostty_surface_t);
+// Ring shared between Pipe's IO thread and the embedder's response-pipe reader
+// so each encoded key's exact prediction timestamp travels with the pipe bytes
+// carrying that key. Must outlive the surface.
+#define GHOSTTY_PREDICTION_RECEIPT_RING_CAP 256
+typedef struct {
+  uint64_t queued_count;
+  uint64_t write_begin;
+  uint64_t written_count;
+  uint64_t target_bytes[GHOSTTY_PREDICTION_RECEIPT_RING_CAP];
+  uint64_t noted_ns[GHOSTTY_PREDICTION_RECEIPT_RING_CAP];
+} ghostty_prediction_receipt_ring_s;
+GHOSTTY_API void ghostty_surface_set_response_receipt_target(ghostty_surface_t, ghostty_prediction_receipt_ring_s*);
 // ROOTSHELL-PREDICT END FROZEN-ABI (id=ghostty-h-prediction)
 
 GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);

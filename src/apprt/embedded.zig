@@ -2488,12 +2488,27 @@ pub const CAPI = struct {
     }
 
     /// Whether the key last given to ghostty_surface_key was taken by a
-    /// binding (a consumed press, the release that pairs with one, or an
-    /// action that closed the surface) and so did not go on to the program.
+    /// binding or suppressed by surface state (read-only mode, VT Keyboard
+    /// Action Mode, or an exited process) and so did not go on to the program.
     /// It reads no surface, so it holds after a close. Call on the same
     /// thread, right after ghostty_surface_key.
     export fn ghostty_last_key_taken_by_binding() bool {
         return CoreSurface.last_key_taken_by_binding;
+    }
+
+    /// Whether keyboard/typed input to the running program is suppressed on
+    /// this surface (read-only mode, VT Keyboard Action Mode, or exited child).
+    export fn ghostty_surface_input_suppressed(surface: *Surface) bool {
+        return surface.core_surface.inputSuppressed();
+    }
+
+    /// Register the response-pipe receipt ring updated by the Pipe backend
+    /// before writing an encoded key that requested a prediction receipt.
+    export fn ghostty_surface_set_response_receipt_target(
+        surface: *Surface,
+        target: ?*CoreSurface.PredictionReceiptRing,
+    ) void {
+        surface.core_surface.setResponseReceiptTarget(target);
     }
     // ROOTSHELL-PREDICT END FROZEN-ABI (id=embedded-prediction)
 

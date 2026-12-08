@@ -604,6 +604,7 @@ fn drainMailbox(
                     self.flags.linefeed_mode,
                 );
             },
+            .arm_prediction_receipt => |noted_ns| io.armPredictionReceipt(noted_ns),
         }
     }
 

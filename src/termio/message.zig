@@ -246,6 +246,12 @@ pub const Message = union(enum) {
     /// Write where the data is allocated and must be freed.
     write_alloc: WriteReq.Alloc,
 
+    /// Arm a prediction receipt stamped `noted_ns` for the immediately
+    /// following response-pipe key write, published before its bytes enter
+    /// the pipe so the reader never drains them before seeing the offset.
+    /// ROOTSHELL-PREDICT (id=termio-msg-prediction-receipt)
+    arm_prediction_receipt: u64,
+
     /// The payload of the kitty_clipboard_grant_* messages. The
     /// password is allocated and must be freed.
     pub const KittyClipboardGrant = struct {

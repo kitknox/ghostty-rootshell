@@ -517,6 +517,10 @@ pub inline fn queueWrite(
     try self.backend.queueWrite(self.alloc, td, data, linefeed);
 }
 
+pub inline fn armPredictionReceipt(self: *Termio, noted_ns: u64) void {
+    self.backend.armPredictionReceipt(noted_ns);
+}
+
 /// Update the configuration.
 pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !void {
     // The remainder of this function is modifying terminal state or

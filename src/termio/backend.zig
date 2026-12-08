@@ -122,6 +122,13 @@ pub const Backend = union(Kind) {
         }
     }
 
+    pub fn armPredictionReceipt(self: *Backend, noted_ns: u64) void {
+        switch (self.*) {
+            .pipe => |*p| p.armPredictionReceipt(noted_ns),
+            .exec, .tmux => {},
+        }
+    }
+
     pub fn childExitedAbnormally(
         self: *Backend,
         gpa: Allocator,

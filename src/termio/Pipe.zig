@@ -39,6 +39,28 @@ current_size: pty_pkg.winsize,
 /// the quit pipe signal.
 quit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
+/// Total bytes written to `response_write_fd` so far (IO thread only).
+response_written_bytes: u64 = 0,
+
+/// Pending key prediction timestamp armed for the immediately following
+/// `queueWrite` call on the IO thread (0 when none).
+pending_receipt_ns: u64 = 0,
+
+/// Embedder-owned receipt ring updated before writing an encoded key that
+/// requested a prediction receipt.
+response_receipt_target: std.atomic.Value(?*PredictionReceiptRing) = .init(null),
+
+pub const prediction_receipt_ring_cap = 256;
+
+/// Matches ghostty_prediction_receipt_ring_s in include/ghostty.h.
+pub const PredictionReceiptRing = extern struct {
+    queued_count: u64 = 0,
+    write_begin: u64 = 0,
+    written_count: u64 = 0,
+    target_bytes: [prediction_receipt_ring_cap]u64 = @splat(0),
+    noted_ns: [prediction_receipt_ring_cap]u64 = @splat(0),
+};
+
 pub const Config = struct {
     /// Working directory (optional)
     cwd: ?[]const u8 = null,
@@ -260,7 +282,15 @@ pub fn queueWrite(
     _ = alloc;
     _ = td;
 
+    const pending_ns = self.pending_receipt_ns;
+    self.pending_receipt_ns = 0;
+
     if (data.len == 0) return;
+
+    if (pending_ns > 0) {
+        const total_len = data.len + @as(usize, if (linefeed) 1 else 0);
+        self.publishPredictionReceipt(self.response_written_bytes + total_len, pending_ns);
+    }
 
     // Write terminal responses to the response pipe for Swift to read.
     //
@@ -326,7 +356,32 @@ fn writeAllToResponsePipe(self: *Pipe, data: []const u8) !void {
         }
 
         total_written += written;
+        self.response_written_bytes += written;
     }
+}
+
+pub fn setResponseReceiptTarget(self: *Pipe, target: ?*PredictionReceiptRing) void {
+    self.response_receipt_target.store(target, .release);
+}
+
+pub fn noteQueuedPredictionReceipt(self: *Pipe) void {
+    if (self.response_receipt_target.load(.acquire)) |ring| {
+        _ = @atomicRmw(u64, &ring.queued_count, .Add, 1, .seq_cst);
+    }
+}
+
+pub fn armPredictionReceipt(self: *Pipe, noted_ns: u64) void {
+    self.pending_receipt_ns = noted_ns;
+}
+
+fn publishPredictionReceipt(self: *Pipe, target_bytes: u64, noted_ns: u64) void {
+    const ring = self.response_receipt_target.load(.acquire) orelse return;
+    const w = @atomicLoad(u64, &ring.written_count, .monotonic);
+    const idx: usize = @intCast(w % prediction_receipt_ring_cap);
+    @atomicStore(u64, &ring.write_begin, w + 1, .seq_cst);
+    @atomicStore(u64, &ring.target_bytes[idx], target_bytes, .seq_cst);
+    @atomicStore(u64, &ring.noted_ns[idx], noted_ns, .seq_cst);
+    @atomicStore(u64, &ring.written_count, w + 1, .seq_cst);
 }
 
 /// Handle abnormal child exit
@@ -360,10 +415,13 @@ pub const ReadThread = struct {
         // Always close our end of the quit pipe when we exit.
         defer compat_fd.close(quit);
 
-        // Set thread name on Darwin (std.Thread.setName can only name the
-        // current thread on Darwin, and we have no way to get it from within).
+        // Set thread name and QoS on Darwin so incoming echoes aren't delayed
+        // behind efficiency-core wakeup stalls.
         if (builtin.os.tag.isDarwin()) {
             internal_os.macos.pthread_setname_np(&"io-reader".*);
+            internal_os.macos.setQosClass(.user_initiated) catch |err| {
+                log.warn("io-reader failed to set QoS class err={}", .{err});
+            };
         }
 
         // Set the fd to non-blocking so we can do a tight read loop and
@@ -379,7 +437,7 @@ pub const ReadThread = struct {
             .{ .fd = quit, .events = posix.POLL.IN, .revents = undefined },
         };
 
-        var buf: [1024]u8 = undefined;
+        var buf: [32 * 1024]u8 = undefined;
         while (true) {
             // Tight read loop — drain all available data before polling.
             while (true) {

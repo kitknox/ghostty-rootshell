@@ -1566,6 +1566,9 @@ GHOSTTY_API bool ghostty_surface_prediction_begin_input(ghostty_surface_t);
 // by default; 0 restores the default). They hide again at two thirds of it.
 // Kept across mode changes.
 GHOSTTY_API void ghostty_surface_set_prediction_show_threshold(ghostty_surface_t, uint32_t);
+// Whether predictions are underlined on very slow links and long stalls (the
+// default). Kept across mode changes.
+GHOSTTY_API void ghostty_surface_set_prediction_underline(ghostty_surface_t, bool);
 // Whether keys given to ghostty_surface_key are written to the pty (the
 // default). Off for a surface whose keys the app delivers to the program
 // itself: bindings and typing prediction still see each key.

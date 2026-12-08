@@ -425,6 +425,8 @@ pub const Engine = struct {
 
     srtt_trigger: bool = false,
     flagging: bool = false,
+    /// Whether flagged predictions are drawn underlined (`setUnderline`).
+    underline_enabled: bool = true,
     /// Mirror of `wantsReceipts` for lock-free reads on the input path.
     receipts_wanted: std.atomic.Value(bool) = .init(true),
     glitch_trigger: u32 = 0,
@@ -507,6 +509,12 @@ pub const Engine = struct {
         self.show_low_ns = showLow(show_ns);
         self.updateTriggers();
         self.receipts_wanted.store(self.wantsReceipts(), .monotonic);
+    }
+
+    /// Whether to underline predictions on very slow links and long stalls.
+    /// Off, they draw like the text they predict.
+    pub fn setUnderline(self: *Engine, enabled: bool) void {
+        self.underline_enabled = enabled;
     }
 
     fn showLow(show_ns: u64) u64 {
@@ -1608,7 +1616,7 @@ pub const Engine = struct {
         return .{
             .cells = try cells.toOwnedSlice(alloc),
             .cursor = pos,
-            .underline = self.flagging,
+            .underline = self.flagging and self.underline_enabled,
         };
     }
 
@@ -2063,6 +2071,28 @@ test "predict underline on very slow links" {
     try testing.expect(f1.overlay == null);
     try testing.expectEqualSlices(u16, &.{0}, f1.refresh_rows);
     try testing.expectEqual(@as(usize, 0), r.frame(421 * ms).refresh_rows.len);
+}
+
+test "predict underline can be turned off" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    r.e.setUnderline(false);
+
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = r.frame(400 * ms);
+    _ = r.note("b", 410 * ms);
+    const f0 = r.frame(411 * ms);
+    try testing.expect(r.e.flagging);
+    try testing.expect(!f0.overlay.?.underline);
+
+    // Turning it back on redraws the pending prediction underlined.
+    r.e.setUnderline(true);
+    const f1 = r.frame(412 * ms);
+    try testing.expect(f1.overlay.?.underline);
+    try testing.expectEqualSlices(u16, &.{0}, f1.refresh_rows);
 }
 
 test "predict next deadline" {

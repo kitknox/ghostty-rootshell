@@ -176,6 +176,9 @@ prediction_receipt: bool = false,
 /// Echo round trip above which predictions show, kept for an engine that
 /// doesn't exist yet. Apprt thread only.
 prediction_show_ns: u64 = rendererpkg.predict.default_show_ns,
+/// Whether slow-link predictions are underlined, kept for an engine that
+/// doesn't exist yet. Apprt thread only.
+prediction_underline: bool = true,
 
 /// All our sizing information.
 size: rendererpkg.Size,
@@ -3154,6 +3157,7 @@ pub fn setPredictionMode(self: *Surface, mode: rendererpkg.predict.Mode) !void {
         const e = try self.alloc.create(rendererpkg.predict.Engine);
         e.* = .init(self.alloc);
         e.setShowThreshold(self.prediction_show_ns);
+        e.setUnderline(self.prediction_underline);
         self.prediction = e;
         self.renderer_state.prediction = e;
         break :engine e;
@@ -3175,6 +3179,18 @@ pub fn setPredictionShowThreshold(self: *Surface, show_ms: u32) !void {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
     engine.setShowThreshold(self.prediction_show_ns);
+    try self.queueRender();
+}
+
+/// Whether predictions are underlined on very slow links and long stalls
+/// (the default). Lasts across mode changes.
+pub fn setPredictionUnderline(self: *Surface, enabled: bool) !void {
+    self.prediction_underline = enabled;
+    const engine = self.prediction orelse return;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    engine.setUnderline(enabled);
     try self.queueRender();
 }
 

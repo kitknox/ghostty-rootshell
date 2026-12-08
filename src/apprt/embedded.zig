@@ -2479,6 +2479,14 @@ pub const CAPI = struct {
         };
     }
 
+    /// Whether predictions are underlined on very slow links and long
+    /// stalls (the default). Kept across mode changes.
+    export fn ghostty_surface_set_prediction_underline(surface: *Surface, enabled: bool) void {
+        surface.core_surface.setPredictionUnderline(enabled) catch |err| {
+            log.err("error setting prediction underline err={}", .{err});
+        };
+    }
+
     /// Whether keys given to ghostty_surface_key are written to the pty
     /// (the default). An embedder that delivers each key to the program some
     /// other way turns this off: bindings, the viewport and selection, and

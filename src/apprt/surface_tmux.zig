@@ -234,6 +234,7 @@ pub const TmuxTopologySnapshot = struct {
                 .active_pane_id = window.active_pane_id,
                 .index = window.index,
                 .zoomed = window.zoomed,
+                .zoomed_pane_id = window.zoomed_pane_id, // ROOTSHELL-TMUX (id=tmux-floating-panes)
                 .name = try arena_alloc.dupe(u8, window.name),
             };
             // Resolve the tab title with the same precedence as the live path

@@ -223,7 +223,7 @@ pub fn planTmuxReconcile(
             .layout = layout_ptr,
             // When zoomed, tmux shows the window's active pane fullscreen.
             // ROOTSHELL-TMUX (id=tmux-zoom)
-            .zoomed_pane_id = if (window.zoomed) window.active_pane_id else null,
+            .zoomed_pane_id = if (window.zoomed) window.zoomed_pane_id orelse window.active_pane_id else null,
         } };
         op_idx += 1;
 
@@ -289,32 +289,14 @@ fn lookupPaneRef(panes: []const PaneRef, id: usize) ?*terminal.tmux.Viewer.Pane 
     return null;
 }
 
+/// Tiled and floating panes alike. ROOTSHELL-TMUX (id=tmux-floating-panes)
 fn countPanesInLayout(layout: terminal.tmux.Layout) usize {
-    switch (layout.content) {
-        .pane => return 1,
-        .horizontal, .vertical => |children| {
-            var count: usize = 0;
-            for (children) |child| {
-                count += countPanesInLayout(child);
-            }
-            return count;
-        },
-    }
+    return layout.countPanes();
 }
 
-/// Collect all leaf pane IDs from a layout tree into a pre-allocated slice.
+/// Collect all pane IDs, tiled and floating, into a pre-allocated slice.
 fn collectPaneIds(layout: terminal.tmux.Layout, ids: []usize, idx: *usize) void {
-    switch (layout.content) {
-        .pane => |pane_id| {
-            ids[idx.*] = pane_id;
-            idx.* += 1;
-        },
-        .horizontal, .vertical => |children| {
-            for (children) |child| {
-                collectPaneIds(child, ids, idx);
-            }
-        },
-    }
+    layout.collectPaneIds(ids, idx);
 }
 
 /// Build a minimal reconcile payload containing a single `.set_focus`

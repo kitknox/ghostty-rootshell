@@ -189,6 +189,9 @@ pub const Variable = enum {
     /// encodes pane dimensions as `WxH,X,Y[,ID]` with `{...}` for horizontal
     /// splits and `[...]` for vertical splits.
     window_layout,
+    /// The layout as shown: while zoomed, the zoomed pane and the floating
+    /// panes kept above it. ROOTSHELL-TMUX (id=tmux-floating-panes)
+    window_visible_layout,
     /// Name of window.
     window_name,
     /// Pane wrap flag.
@@ -245,6 +248,7 @@ pub const Variable = enum {
             .pane_tabs,
             .version,
             .window_layout,
+            .window_visible_layout,
             .window_name,
             => value,
         };
@@ -291,6 +295,7 @@ pub const Variable = enum {
             .pane_tabs,
             .version,
             .window_layout,
+            .window_visible_layout,
             .window_name,
             => []const u8,
         };

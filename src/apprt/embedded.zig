@@ -2820,6 +2820,9 @@ pub const CAPI = struct {
         pane = 0,
         horizontal = 1,
         vertical = 2,
+        /// No tiled pane; every pane floats. Append-only. ROOTSHELL-TMUX
+        /// (id=tmux-floating-panes)
+        empty = 3,
     };
 
     /// C-flat view of a layout node. Sync with ghostty_tmux_layout_info_s.
@@ -2861,6 +2864,13 @@ pub const CAPI = struct {
                 .y = layout.y,
                 .child_count = ch.len,
             },
+            .empty => out.* = .{
+                .kind = .empty,
+                .width = layout.width,
+                .height = layout.height,
+                .x = layout.x,
+                .y = layout.y,
+            },
         }
     }
 
@@ -2869,11 +2879,61 @@ pub const CAPI = struct {
         index: usize,
     ) ?*const TmuxLayout {
         return switch (layout.content) {
-            .pane => null,
+            .pane, .empty => null,
             .horizontal, .vertical => |ch| if (index < ch.len) &ch[index] else null,
         };
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-capi-reconcile)
+
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-capi-floating): a window
+    // layout's floating panes (tmux 3.8+). Read from the root layout a
+    // set_layout op carries. Sync with ghostty_tmux_floating_pane_s.
+    const CTmuxFloatingPane = extern struct {
+        pane_id: usize = 0,
+        /// Content area in window cells; x/y may be negative.
+        x: isize = 0,
+        y: isize = 0,
+        width: usize = 0,
+        height: usize = 0,
+        /// 0 is the front.
+        z: usize = 0,
+        /// Still shown while the window is zoomed (`new-pane -A`).
+        above_zoom: bool = false,
+        /// Minimized by a client: hidden until shown again.
+        minimized: bool = false,
+    };
+
+    /// 2 when the layout came as tmux 3.8's JSON, which reports floating
+    /// panes (and the server takes the floating pane commands); 1 otherwise.
+    export fn ghostty_tmux_layout_format(layout: *const TmuxLayout) usize {
+        return layout.format;
+    }
+
+    export fn ghostty_tmux_layout_floating_count(layout: *const TmuxLayout) usize {
+        return layout.floating.len;
+    }
+
+    /// Floating panes are ordered back to front.
+    export fn ghostty_tmux_layout_floating(
+        layout: *const TmuxLayout,
+        index: usize,
+        out: *CTmuxFloatingPane,
+    ) bool {
+        if (index >= layout.floating.len) return false;
+        const f = layout.floating[index];
+        out.* = .{
+            .pane_id = f.pane,
+            .x = f.x,
+            .y = f.y,
+            .width = f.width,
+            .height = f.height,
+            .z = f.z,
+            .above_zoom = f.above_zoom,
+            .minimized = f.minimized,
+        };
+        return true;
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-capi-floating)
 
     /// Filter the mods if necessary. This handles settings such as
     /// `macos-option-as-alt`. The filtered mods should be used for

@@ -1496,6 +1496,7 @@ pub const StreamHandler = struct {
                     .enable_pause => 12,
                     .user_query => 13,
                     .pane_snapshot => 14,
+                    .subscribe_layouts => 15, // ROOTSHELL-TMUX (id=tmux-floating-panes)
                 } else 0
             else
                 0;
@@ -4214,7 +4215,11 @@ pub const StreamHandler = struct {
             .vertical => |children| {
                 for (children) |child| logPaneIds(child);
             },
+            .empty => {},
         }
+        for (layout.floating) |f| log.debug("tmux floating pane id={} pos={}x{}+{}+{} z={}", .{
+            f.pane, f.width, f.height, f.x, f.y, f.z,
+        });
     }
 
     test "logPaneIds walks single leaf pane" {

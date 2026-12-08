@@ -14,7 +14,9 @@ const log = std.log.scoped(.terminal_tmux);
 /// a general recommendation is to use an arena allocator for simplicity
 /// in freeing the entire layout at once.
 pub const Layout = struct {
-    /// Width, height of the node
+    /// Width, height of the node. 0 on a JSON root whose window's only pane
+    /// floats: tmux reports that pane there, not the window. ROOTSHELL-TMUX
+    /// (id=tmux-floating-panes)
     width: usize,
     height: usize,
 
@@ -26,13 +28,220 @@ pub const Layout = struct {
     /// (split) horizontally or vertically.
     content: Content,
 
+    /// Panes floating over the window, back to front. Only the root of a
+    /// tmux 3.8+ layout has any. ROOTSHELL-TMUX (id=tmux-floating-panes)
+    floating: []const Floating = &.{},
+
+    /// 2 for tmux 3.8's JSON layout, which reports floating panes; 1 for
+    /// the legacy string, which leaves them out. ROOTSHELL-TMUX
+    /// (id=tmux-floating-panes)
+    format: u8 = 1,
+
     pub const Content = union(enum) {
         pane: usize,
         horizontal: []const Layout,
         vertical: []const Layout,
+        /// No tiled pane: every pane of the window floats. Root only.
+        /// ROOTSHELL-TMUX (id=tmux-floating-panes)
+        empty,
+    };
+
+    /// A floating pane's content area in window cells. `x`/`y` may be
+    /// negative: tmux lets a floating pane hang off the window's edge.
+    pub const Floating = struct {
+        pane: usize,
+        x: isize,
+        y: isize,
+        width: usize,
+        height: usize,
+        /// 0 is the front.
+        z: usize,
+        /// Still shown while the window is zoomed (`new-pane -A`).
+        above_zoom: bool = false,
+        /// Minimized by a client (`control.minimized_option`): not in the
+        /// layout tmux sends, so the viewer marks it.
+        minimized: bool = false,
+
+        /// For `std.mem.sort`: the back (highest z) first.
+        pub fn backToFront(_: void, a: Floating, b: Floating) bool {
+            return a.z > b.z;
+        }
     };
 
     pub const ParseError = Allocator.Error || error{SyntaxError};
+
+    /// Parse a layout as tmux sends it: the JSON form when the control
+    /// client set `new-layouts` (tmux 3.8+), else the checksummed string.
+    /// ROOTSHELL-TMUX (id=tmux-floating-panes)
+    pub fn parseServer(
+        alloc: Allocator,
+        str: []const u8,
+    ) (ParseError || error{ChecksumMismatch})!Layout {
+        if (str.len > 0 and str[0] == '{') return try parseJson(alloc, str);
+        return try parseWithChecksum(alloc, str);
+    }
+
+    /// Largest JSON layout accepted; the node and depth caps bound the tree,
+    /// this bounds the parse itself. A real 1024-pane layout is ~100 KiB.
+    const max_json_len = 256 * 1024;
+
+    /// Parse tmux 3.8's JSON layout (`{"V":2,"L":{...}}`). Floating panes
+    /// (leaves with a `z`) are lifted out of the tree into `floating`; a
+    /// split left with one tiled child collapses into it, and a window with
+    /// no tiled pane gets `.empty` content.
+    pub fn parseJson(alloc: Allocator, str: []const u8) ParseError!Layout {
+        if (str.len > max_json_len) return error.SyntaxError;
+        const value = std.json.parseFromSliceLeaky(std.json.Value, alloc, str, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.SyntaxError,
+        };
+        if (value != .object) return error.SyntaxError;
+        if ((jsonInt(value.object, "V") orelse return error.SyntaxError) != 2) return error.SyntaxError;
+        const root = value.object.get("L") orelse return error.SyntaxError;
+
+        var floating: std.ArrayList(Floating) = .empty;
+        var node_count: usize = 0;
+        const tiled = try jsonNode(alloc, root, 0, &node_count, &floating);
+        std.mem.sort(Floating, floating.items, {}, Floating.backToFront);
+
+        var layout: Layout = tiled orelse .{ .width = 0, .height = 0, .x = 0, .y = 0, .content = .empty };
+        // A collapsed root takes the window's size, not its one child's. When
+        // the window's only pane floats, the root IS that pane (its signed
+        // place and size, not the window's), so the size stays unknown (0).
+        if (tiled != null or root.object.get("z") == null) {
+            const box = try jsonBox(root.object);
+            layout.width = box.width;
+            layout.height = box.height;
+        }
+        layout.floating = try floating.toOwnedSlice(alloc);
+        layout.format = 2;
+        return layout;
+    }
+
+    const JsonBox = struct { width: usize, height: usize, x: isize, y: isize };
+
+    fn jsonInt(object: std.json.ObjectMap, key: []const u8) ?i64 {
+        return switch (object.get(key) orelse return null) {
+            .integer => |i| i,
+            else => null,
+        };
+    }
+
+    fn jsonBox(object: std.json.ObjectMap) ParseError!JsonBox {
+        const width = jsonInt(object, "w") orelse return error.SyntaxError;
+        const height = jsonInt(object, "h") orelse return error.SyntaxError;
+        const x = jsonInt(object, "x") orelse return error.SyntaxError;
+        const y = jsonInt(object, "y") orelse return error.SyntaxError;
+        if (width < 1 or height < 1) return error.SyntaxError;
+        return .{
+            .width = std.math.cast(usize, width) orelse return error.SyntaxError,
+            .height = std.math.cast(usize, height) orelse return error.SyntaxError,
+            .x = std.math.cast(isize, x) orelse return error.SyntaxError,
+            .y = std.math.cast(isize, y) orelse return error.SyntaxError,
+        };
+    }
+
+    /// The tiled part of one JSON node, or null when all of it floats.
+    fn jsonNode(
+        alloc: Allocator,
+        value: std.json.Value,
+        depth: usize,
+        node_count: *usize,
+        floating: *std.ArrayList(Floating),
+    ) ParseError!?Layout {
+        if (depth > max_parse_depth) return error.SyntaxError;
+        node_count.* += 1;
+        if (node_count.* > max_parse_nodes) return error.SyntaxError;
+        if (value != .object) return error.SyntaxError;
+        const object = value.object;
+        const kind = switch (object.get("t") orelse return error.SyntaxError) {
+            .string => |s| s,
+            else => return error.SyntaxError,
+        };
+        const box = try jsonBox(object);
+
+        if (std.mem.eql(u8, kind, "p")) {
+            // "I" is the pane id ("%7"); "i" is only its index in the window.
+            const id_str = switch (object.get("I") orelse return error.SyntaxError) {
+                .string => |s| s,
+                else => return error.SyntaxError,
+            };
+            if (id_str.len < 2 or id_str[0] != '%') return error.SyntaxError;
+            const pane = std.fmt.parseInt(usize, id_str[1..], 10) catch return error.SyntaxError;
+            if (object.get("z") != null) {
+                const z = jsonInt(object, "z") orelse return error.SyntaxError;
+                try floating.append(alloc, .{
+                    .pane = pane,
+                    .x = box.x,
+                    .y = box.y,
+                    .width = box.width,
+                    .height = box.height,
+                    .z = std.math.cast(usize, z) orelse return error.SyntaxError,
+                });
+                return null;
+            }
+            return .{
+                .width = box.width,
+                .height = box.height,
+                .x = std.math.cast(usize, box.x) orelse return error.SyntaxError,
+                .y = std.math.cast(usize, box.y) orelse return error.SyntaxError,
+                .content = .{ .pane = pane },
+            };
+        }
+
+        const horizontal = std.mem.eql(u8, kind, "h");
+        if (!horizontal and !std.mem.eql(u8, kind, "v")) return error.SyntaxError;
+        const children = switch (object.get("c") orelse return error.SyntaxError) {
+            .array => |a| a.items,
+            else => return error.SyntaxError,
+        };
+        var tiled: std.ArrayList(Layout) = .empty;
+        for (children) |child| {
+            if (try jsonNode(alloc, child, depth + 1, node_count, floating)) |l| try tiled.append(alloc, l);
+        }
+        switch (tiled.items.len) {
+            0 => return null,
+            1 => return tiled.items[0],
+            else => {},
+        }
+        const nodes = try tiled.toOwnedSlice(alloc);
+        return .{
+            .width = box.width,
+            .height = box.height,
+            .x = std.math.cast(usize, box.x) orelse return error.SyntaxError,
+            .y = std.math.cast(usize, box.y) orelse return error.SyntaxError,
+            .content = if (horizontal) .{ .horizontal = nodes } else .{ .vertical = nodes },
+        };
+    }
+
+    /// Whether `pane_id` is in this layout, tiled or floating.
+    pub fn containsPane(self: Layout, pane_id: usize) bool {
+        for (self.floating) |f| if (f.pane == pane_id) return true;
+        return switch (self.content) {
+            .pane => |id| id == pane_id,
+            .empty => false,
+            .horizontal, .vertical => |children| {
+                for (children) |child| if (child.containsPane(pane_id)) return true;
+                return false;
+            },
+        };
+    }
+
+    /// Every pane id, tiled in layout order, then floating back to front.
+    pub fn collectPaneIds(self: Layout, ids: []usize, idx: *usize) void {
+        switch (self.content) {
+            .pane => |id| {
+                ids[idx.*] = id;
+                idx.* += 1;
+            },
+            .empty => {},
+            .horizontal, .vertical => |children| for (children) |child| child.collectPaneIds(ids, idx),
+        }
+        for (self.floating) |f| {
+            ids[idx.*] = f.pane;
+            idx.* += 1;
+        }
+    }
 
     /// Parse a layout string that includes a 4-character checksum prefix.
     ///
@@ -336,8 +545,9 @@ pub const Layout = struct {
     /// parse-time depth cap; siblings are iterated. ROOTSHELL-TMUX
     /// (id=viewer-topology-caps)
     pub fn countPanes(self: Layout) usize {
-        return switch (self.content) {
+        return self.floating.len + switch (self.content) {
             .pane => 1,
+            .empty => 0,
             .horizontal, .vertical => |children| total: {
                 var total: usize = 0;
                 for (children) |child| total += child.countPanes();
@@ -352,6 +562,7 @@ pub const Layout = struct {
     fn countTreeNodes(layout: Layout) usize {
         return switch (layout.content) {
             .pane => 1,
+            .empty => 0,
             .horizontal, .vertical => |children| countChildrenNodes(children),
         };
     }
@@ -388,6 +599,7 @@ pub const Layout = struct {
                 nodes[idx] = .{ .leaf = view };
                 return idx + 1;
             },
+            .empty => idx,
             .horizontal => |children| fillChildrenNodes(V, .horizontal, children, nodes, idx, resolver),
             .vertical => |children| fillChildrenNodes(V, .vertical, children, nodes, idx, resolver),
         };
@@ -465,8 +677,11 @@ pub const Layout = struct {
             .height = self.height,
             .x = self.x,
             .y = self.y,
+            .floating = try alloc.dupe(Floating, self.floating),
+            .format = self.format,
             .content = switch (self.content) {
                 .pane => |id| .{ .pane = id },
+                .empty => .empty,
                 inline .horizontal, .vertical => |children, tag| content: {
                     const cloned = try alloc.alloc(Layout, children.len);
                     for (children, 0..) |child, i| {
@@ -1283,4 +1498,135 @@ test "computeSplitRatio: zero dimension returns 0.5" {
     };
     const ratio = Layout.computeSplitRatio(true, children);
     try testing.expectEqual(@as(f16, 0.5), ratio);
+}
+
+// ROOTSHELL-TMUX (id=tmux-floating-panes): layouts below are verbatim tmux 3.8
+// output for a control client that set `new-layouts`.
+
+test "json layout: floating panes lift out, back to front" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const layout = try Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"h","w":120,"h":40,"x":0,"y":0,"c":[{"t":"p","w":60,"h":40,"x":0,"y":0,"l":2,"i":0,"I":"%0"},{"t":"p","w":59,"h":40,"x":61,"y":0,"l":1,"i":1,"I":"%1"},{"t":"p","w":38,"h":8,"x":6,"y":4,"l":0,"i":2,"z":1,"I":"%2"},{"t":"p","w":60,"h":10,"x":4,"y":2,"a":true,"i":3,"z":0,"I":"%3"}]}}
+    );
+    try testing.expectEqual(2, layout.format);
+    try testing.expectEqual(120, layout.width);
+    const tiled = layout.content.horizontal;
+    try testing.expectEqual(2, tiled.len);
+    try testing.expectEqual(0, tiled[0].content.pane);
+    try testing.expectEqual(1, tiled[1].content.pane);
+    try testing.expectEqual(61, tiled[1].x);
+    try testing.expectEqual(2, layout.floating.len);
+    try testing.expectEqual(2, layout.floating[0].pane);
+    try testing.expectEqual(3, layout.floating[1].pane);
+    try testing.expectEqual(@as(isize, 6), layout.floating[0].x);
+    try testing.expectEqual(38, layout.floating[0].width);
+    try testing.expectEqual(4, layout.countPanes());
+    try testing.expect(layout.containsPane(3));
+    try testing.expect(!layout.containsPane(9));
+
+    var ids: [4]usize = undefined;
+    var n: usize = 0;
+    layout.collectPaneIds(&ids, &n);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, ids[0..n]);
+
+    const cloned = try layout.clone(arena.allocator());
+    try testing.expectEqual(2, cloned.floating.len);
+    try testing.expectEqual(2, cloned.format);
+}
+
+test "json layout: a split left with one tiled child collapses" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const layout = try Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"v","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":100,"h":30,"x":0,"y":0,"l":0,"i":0,"I":"%4"},{"t":"p","w":50,"h":7,"x":4,"y":2,"a":true,"i":1,"z":0,"I":"%5"}]}}
+    );
+    try testing.expectEqual(4, layout.content.pane);
+    try testing.expectEqual(100, layout.width);
+    try testing.expectEqual(1, layout.floating.len);
+    try testing.expectEqual(5, layout.floating[0].pane);
+}
+
+test "json layout: every pane floating leaves an empty tiled root" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const layout = try Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"v","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":50,"h":7,"x":8,"y":4,"l":0,"i":0,"z":1,"I":"%4"},{"t":"p","w":50,"h":7,"x":4,"y":2,"a":true,"i":1,"z":0,"I":"%6"}]}}
+    );
+    try testing.expect(layout.content == .empty);
+    try testing.expectEqual(100, layout.width);
+    try testing.expectEqual(30, layout.height);
+    try testing.expectEqual(2, layout.countPanes());
+    try testing.expectEqual(0, Layout.countTreeNodes(layout));
+
+    // A lone floating pane is the whole layout.
+    const single = try Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"p","w":50,"h":7,"x":8,"y":4,"a":true,"i":0,"z":0,"I":"%4"}}
+    );
+    try testing.expect(single.content == .empty);
+    try testing.expectEqual(1, single.floating.len);
+    try testing.expectEqual(0, single.width);
+
+    // ...including one hanging off the window's top-left edge.
+    const off = try Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"p","w":50,"h":7,"x":-4,"y":-2,"a":true,"i":0,"z":0,"I":"%4"}}
+    );
+    try testing.expect(off.content == .empty);
+    try testing.expectEqual(@as(isize, -4), off.floating[0].x);
+    try testing.expectEqual(0, off.x);
+}
+
+test "json layout: negative offsets only for floating panes" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const layout = try Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[{"t":"p","w":80,"h":24,"x":0,"y":0,"a":true,"i":0,"I":"%1"},{"t":"p","w":20,"h":5,"x":-3,"y":-1,"i":1,"z":0,"I":"%2"}]}}
+    );
+    try testing.expectEqual(@as(isize, -3), layout.floating[0].x);
+    try testing.expectError(error.SyntaxError, Layout.parseServer(arena.allocator(),
+        \\{"V":2,"L":{"t":"p","w":80,"h":24,"x":-1,"y":0,"a":true,"i":0,"I":"%1"}}
+    ));
+}
+
+test "json layout: malformed input is rejected" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const bad = [_][]const u8{
+        "{",
+        "{\"V\":3,\"L\":{\"t\":\"p\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"i\":0,\"I\":\"%1\"}}",
+        "{\"V\":2}",
+        "{\"V\":2,\"L\":{\"t\":\"q\",\"w\":80,\"h\":24,\"x\":0,\"y\":0}}",
+        "{\"V\":2,\"L\":{\"t\":\"p\",\"w\":0,\"h\":24,\"x\":0,\"y\":0,\"i\":0,\"I\":\"%1\"}}",
+        "{\"V\":2,\"L\":{\"t\":\"p\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"i\":0}}",
+        "{\"V\":2,\"L\":{\"t\":\"p\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"i\":0,\"I\":\"1\"}}",
+        "{\"V\":2,\"L\":{\"t\":\"h\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"c\":{}}}",
+    };
+    for (bad) |s| try testing.expectError(error.SyntaxError, Layout.parseServer(alloc, s));
+
+    // Legacy strings still go through the checksum.
+    try testing.expectError(error.ChecksumMismatch, Layout.parseServer(alloc, "0000,80x24,0,0,1"));
+    const legacy = try Layout.parseServer(alloc, "7ac5,120x40,0,0{59x40,0,0,0,29x40,60,0,1,30x40,90,0,3}");
+    try testing.expectEqual(1, legacy.format);
+    try testing.expectEqual(0, legacy.floating.len);
+}
+
+test "json layout: depth cap" {
+    var arena: ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(alloc, "{\"V\":2,\"L\":");
+    const levels = Layout.max_parse_depth + 2;
+    for (0..levels) |_| try buf.appendSlice(alloc, "{\"t\":\"h\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"c\":[");
+    try buf.appendSlice(alloc, "{\"t\":\"p\",\"w\":80,\"h\":24,\"x\":0,\"y\":0,\"i\":0,\"I\":\"%1\"}");
+    for (0..levels) |_| try buf.appendSlice(alloc, "]}");
+    try buf.appendSlice(alloc, "}");
+    try testing.expectError(error.SyntaxError, Layout.parseServer(alloc, buf.items));
 }

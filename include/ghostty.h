@@ -1215,6 +1215,8 @@ typedef enum {
   GHOSTTY_TMUX_LAYOUT_PANE = 0,
   GHOSTTY_TMUX_LAYOUT_HORIZONTAL = 1,
   GHOSTTY_TMUX_LAYOUT_VERTICAL = 2,
+  // ROOTSHELL-TMUX: no tiled pane; every pane floats (id=tmux-floating-panes)
+  GHOSTTY_TMUX_LAYOUT_EMPTY = 3,
 } ghostty_tmux_layout_kind_e;
 
 typedef struct {
@@ -1232,6 +1234,32 @@ GHOSTTY_API bool ghostty_tmux_reconcile_op(void*, uintptr_t, ghostty_tmux_op_s*)
 GHOSTTY_API void ghostty_tmux_reconcile_free(void*);
 GHOSTTY_API void ghostty_tmux_layout_info(const void*, ghostty_tmux_layout_info_s*);
 GHOSTTY_API const void* ghostty_tmux_layout_child(const void*, uintptr_t);
+
+// ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=ghostty-h-tmux-floating): a window
+// layout's floating panes (tmux 3.8+), read from the root layout a set_layout
+// op carries. Mirrors CTmuxFloatingPane in src/apprt/embedded.zig.
+typedef struct {
+  uintptr_t pane_id;
+  // Content area in window cells; x/y may be negative.
+  intptr_t x;
+  intptr_t y;
+  uintptr_t width;
+  uintptr_t height;
+  // 0 is the front.
+  uintptr_t z;
+  // Still shown while the window is zoomed (new-pane -A).
+  bool above_zoom;
+  // Minimized by a client: hidden until shown again.
+  bool minimized;
+} ghostty_tmux_floating_pane_s;
+
+// 2 when the layout came as tmux 3.8's JSON (floating panes reported, the
+// floating pane commands available); 1 for the legacy layout string.
+GHOSTTY_API uintptr_t ghostty_tmux_layout_format(const void*);
+GHOSTTY_API uintptr_t ghostty_tmux_layout_floating_count(const void*);
+// Back to front.
+GHOSTTY_API bool ghostty_tmux_layout_floating(const void*, uintptr_t, ghostty_tmux_floating_pane_s*);
+// ROOTSHELL-TMUX END FROZEN-ABI (id=ghostty-h-tmux-floating)
 GHOSTTY_API ghostty_surface_t ghostty_surface_new_tmux_pane(
     ghostty_app_t,
     ghostty_surface_t,
@@ -1428,7 +1456,7 @@ GHOSTTY_API void ghostty_surface_send_input(ghostty_surface_t, const char*, uint
 // in_flight_cmd_kind: 0 none, 1 list_windows, 2 pane_history, 3 pane_visible,
 //   4 pane_state, 5 tmux_version, 6 subscribe_titles, 7 pane_mode_query,
 //   8 client_size, 9 continue_pane, 10 pane_color_report, 11 user,
-//   12 enable_pause, 13 user_query, 14 pane_snapshot
+//   12 enable_pause, 13 user_query, 14 pane_snapshot, 15 subscribe_layouts
 // parser_last_error/viewer_last_error: 0 none, 1 stray_byte_broken,
 //   2 buffer_overflow, 3 block_mismatch, 4 control_error, 5 unexpected_block,
 //   6 defunct, 7 sent_fifo_oom, 8 resync_rebuild_failed

@@ -111,6 +111,10 @@ pub const Options = struct {
     /// for HTML or the actual palette indexes for VT).
     palette: ?*const color.Palette = null,
 
+    /// ROOTSHELL: emit cell hyperlinks as OSC 8 in VT output (HTML always
+    /// emits them). Off by default, as upstream; restoration replays need it.
+    vt_hyperlinks: bool = false,
+
     pub const plain: Options = .{ .emit = .plain };
     pub const vt: Options = .{ .emit = .vt };
     pub const html: Options = .{ .emit = .html };
@@ -1390,6 +1394,13 @@ pub const PageFormatter = struct {
                 // This cell is not blank. If we have accumulated blank cells
                 // then we want to emit them now.
                 if (blank_cells > 0) {
+                    // ROOTSHELL: blanks go out as spaces, which an open
+                    // OSC 8 link would take in.
+                    if (comptime emit == .vt) if (current_hyperlink_id != null) {
+                        try self.formatHyperlinkClose(emit, writer);
+                        current_hyperlink_id = null;
+                    };
+
                     try writer.splatByteAll(' ', blank_cells);
 
                     if (self.point_map) |*map| try self.appendBlankPoints(
@@ -1485,10 +1496,8 @@ pub const PageFormatter = struct {
 
                 // Hyperlink state
                 hyperlink: {
-                    // We currently only emit hyperlinks for HTML. In the
-                    // future we can support emitting OSC 8 hyperlinks for
-                    // VT output as well.
-                    if (comptime emit != .html) break :hyperlink;
+                    // ROOTSHELL: VT emits OSC 8 only when asked.
+                    if (!self.emitsHyperlinks(emit)) break :hyperlink;
 
                     // Get the hyperlink ID. This ID is our internal ID,
                     // not necessarily the OSC8 ID.
@@ -1513,17 +1522,20 @@ pub const PageFormatter = struct {
                     current_hyperlink_id = link_id;
 
                     // Emit the opening hyperlink tag
-                    const uri = uri: {
-                        const link = self.page.hyperlink_set.get(
-                            self.page.memory,
-                            link_id,
-                        );
-                        break :uri link.uri.offset.ptr(self.page.memory)[0..link.uri.len];
+                    const link = self.page.hyperlink_set.get(
+                        self.page.memory,
+                        link_id,
+                    );
+                    const uri = link.uri.offset.ptr(self.page.memory)[0..link.uri.len];
+                    const explicit_id: ?[]const u8 = switch (link.id) {
+                        .explicit => |slice| slice.slice(self.page.memory),
+                        .implicit => null,
                     };
                     try self.formatHyperlinkOpen(
                         emit,
                         writer,
                         uri,
+                        explicit_id,
                     );
 
                     // If we have a point map, we map the hyperlink to
@@ -1534,6 +1546,7 @@ pub const PageFormatter = struct {
                             emit,
                             &discarding.writer,
                             uri,
+                            explicit_id,
                         );
                         map.map.appendNTimes(
                             map.alloc,
@@ -1708,12 +1721,18 @@ pub const PageFormatter = struct {
             // cell must belong to the currently open hyperlink (or none).
             // Transitions take the slow path. This is checked after blank
             // accounting because blank cells never touch hyperlink state.
-            if (comptime emit == .html) {
+            if (self.emitsHyperlinks(emit)) {
                 if (cell.hyperlink) {
                     const run_id = run_hyperlink_id orelse break;
                     const cell_id = self.page.lookupHyperlink(cell) orelse break;
                     if (cell_id != run_id) break;
                 } else if (run_hyperlink_id != null) break;
+
+                // ROOTSHELL: VT blanks are spaces an open link would take
+                // in; the slow path closes it first.
+                if (comptime emit == .vt) {
+                    if (pending > 0 and run_hyperlink_id != null) break;
+                }
             }
 
             // The page coordinate of this cell, for point tracking.
@@ -2102,14 +2121,31 @@ pub const PageFormatter = struct {
         }
     }
 
+    /// ROOTSHELL: whether cell hyperlinks are written in this format.
+    inline fn emitsHyperlinks(self: *const PageFormatter, comptime emit: Format) bool {
+        return switch (emit) {
+            .plain => false,
+            .vt => self.opts.vt_hyperlinks,
+            .html => true,
+        };
+    }
+
     fn formatHyperlinkOpen(
         self: PageFormatter,
         comptime emit: Format,
         writer: *std.Io.Writer,
         uri: []const u8,
+        explicit_id: ?[]const u8,
     ) std.Io.Writer.Error!void {
         switch (emit) {
-            .plain, .vt => unreachable,
+            .plain => unreachable,
+
+            // ROOTSHELL: an implicit id is the screen's own counter, so the
+            // replaying terminal assigns a fresh one.
+            .vt => if (explicit_id) |id|
+                try writer.print("\x1b]8;id={s};{s}\x1b\\", .{ id, uri })
+            else
+                try writer.print("\x1b]8;;{s}\x1b\\", .{uri}),
 
             // layout since we're primarily using it as a CSS wrapper.
             .html => {
@@ -2131,7 +2167,8 @@ pub const PageFormatter = struct {
     ) std.Io.Writer.Error!void {
         const str: []const u8 = switch (emit) {
             .html => "</a>",
-            .plain, .vt => return,
+            .vt => "\x1b]8;;\x1b\\",
+            .plain => return,
         };
 
         try writer.writeAll(str);
@@ -6898,6 +6935,42 @@ test "Page VT background color on trailing blank cells" {
 
     // This should be true but currently fails due to the bug
     try testing.expect(has_red_bg_line1);
+}
+
+test "Page VT hyperlinks only when asked" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var t = try Terminal.init(io, alloc, .{ .cols = 40, .rows = 4 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+
+    // Blank cells after the link, then a link with an explicit id.
+    s.nextSlice("a \x1b]8;;https://a.test\x1b\\link\x1b]8;;\x1b\\\x1b[3Cb " ++
+        "\x1b]8;id=x;https://b.test\x1b\\one\x1b]8;;\x1b\\");
+    const page = t.screens.active.pages.pages.last.?.page();
+
+    {
+        var builder: std.Io.Writer.Allocating = .init(alloc);
+        defer builder.deinit();
+        var formatter: PageFormatter = .init(page, .vt);
+        try formatter.format(&builder.writer);
+        try testing.expectEqualStrings("a link   b one", builder.writer.buffered());
+    }
+
+    var opts: Options = .vt;
+    opts.vt_hyperlinks = true;
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+    var formatter: PageFormatter = .init(page, opts);
+    try formatter.format(&builder.writer);
+    try testing.expectEqualStrings(
+        "a \x1b]8;;https://a.test\x1b\\link\x1b]8;;\x1b\\   b " ++
+            "\x1b]8;id=x;https://b.test\x1b\\one\x1b]8;;\x1b\\",
+        builder.writer.buffered(),
+    );
 }
 
 test "Page HTML with hyperlinks" {

@@ -2,7 +2,8 @@
 //!
 //! Serializes a terminal as VT bytes that rebuild it in a fresh terminal: both
 //! screens, their Kitty keyboard stacks and DECSC slots, modes and their
-//! XTSAVE values, tab stops, margins, charsets, the pen and the cursor. The
+//! XTSAVE values, tab stops, margins, charsets, the pen and the cursor. Cell
+//! hyperlinks are replayed as OSC 8 links, each closed again within the dump. The
 //! embedder stores the bytes and replays them into a new surface after the
 //! process is relaunched while the remote program kept running.
 //!
@@ -304,6 +305,7 @@ fn dumpOptions(t: *const Terminal, unwrap: bool) formatter.Options {
         .unwrap = unwrap,
         .trim = false,
         .palette = &t.colors.palette.current,
+        .vt_hyperlinks = true,
     };
 }
 
@@ -606,6 +608,7 @@ fn writeCursorStyle(t: *const Terminal, w: *Writer) Writer.Error!void {
 }
 
 const testing = std.testing;
+const point = @import("point.zig");
 
 /// Feeds `input` to a terminal, replays its snapshot into a second one and
 /// hands both to `check`.
@@ -975,6 +978,84 @@ test "restoration: an open hyperlink and protection are not carried over" {
                 try testing.expect(a.screens.active.cursor.protected);
                 try testing.expect(b.screens.active.cursor.hyperlink == null);
                 try testing.expect(!b.screens.active.cursor.protected);
+            }
+        }.check,
+    );
+}
+
+/// The link of the cell at `pt` on screen `key`: its URI and explicit id.
+fn expectLink(
+    t: *Terminal,
+    key: @TypeOf(t.screens.active_key),
+    pt: point.Point,
+    uri: ?[]const u8,
+    id: ?[]const u8,
+) !void {
+    const p = t.screens.get(key).?.pages.pin(pt).?;
+    const cell = p.rowAndCell().cell;
+    const page = p.node.page();
+    const link_id = (if (cell.hyperlink) page.lookupHyperlink(cell) else null) orelse {
+        try testing.expect(uri == null);
+        return;
+    };
+    const link = page.hyperlink_set.get(page.memory, link_id);
+    try testing.expectEqualStrings(uri.?, link.uri.slice(page.memory));
+    switch (link.id) {
+        .explicit => |slice| try testing.expectEqualStrings(id.?, slice.slice(page.memory)),
+        .implicit => try testing.expect(id == null),
+    }
+}
+
+test "restoration: cell hyperlinks are replayed" {
+    // Blank cells after the first link, an explicit id on the second.
+    try expectRoundTrip(
+        "a \x1b]8;;https://a.test\x1b\\link\x1b]8;;\x1b\\\x1b[3Cb " ++
+            "\x1b]8;id=x;https://b.test\x1b\\one\x1b]8;;\x1b\\",
+        struct {
+            fn check(_: *Terminal, b: *Terminal) !void {
+                try expectLink(b, .primary, .{ .active = .{ .x = 1, .y = 0 } }, null, null);
+                for (2..6) |x| try expectLink(b, .primary, .{ .active = .{
+                    .x = @intCast(x),
+                    .y = 0,
+                } }, "https://a.test", null);
+                for (6..11) |x| try expectLink(b, .primary, .{ .active = .{
+                    .x = @intCast(x),
+                    .y = 0,
+                } }, null, null);
+                for (11..14) |x| try expectLink(b, .primary, .{ .active = .{
+                    .x = @intCast(x),
+                    .y = 0,
+                } }, "https://b.test", "x");
+                try testing.expect(b.screens.active.cursor.hyperlink == null);
+            }
+        }.check,
+    );
+}
+
+test "restoration: hyperlinks in scrollback and on the alternate screen" {
+    // A link across a soft wrap, scrolled into history, then a link on the
+    // alternate screen.
+    try expectRoundTrip(
+        "0123456789abcdef\x1b]8;;https://wrap.test\x1b\\WXYZwxyz\x1b]8;;\x1b\\\r\n" ++
+            "\n\n\n\n\n\n" ++
+            "\x1b[?1049h\x1b[3;5H\x1b]8;id=alt;https://alt.test\x1b\\alt\x1b]8;;\x1b\\",
+        struct {
+            fn check(_: *Terminal, b: *Terminal) !void {
+                for (16..20) |x| try expectLink(b, .primary, .{ .screen = .{
+                    .x = @intCast(x),
+                    .y = 0,
+                } }, "https://wrap.test", null);
+                for (0..4) |x| try expectLink(b, .primary, .{ .screen = .{
+                    .x = @intCast(x),
+                    .y = 1,
+                } }, "https://wrap.test", null);
+                try expectLink(b, .primary, .{ .screen = .{ .x = 4, .y = 1 } }, null, null);
+                try expectLink(b, .primary, .{ .screen = .{ .x = 15, .y = 0 } }, null, null);
+                for (4..7) |x| try expectLink(b, .alternate, .{ .active = .{
+                    .x = @intCast(x),
+                    .y = 2,
+                } }, "https://alt.test", "alt");
+                try expectLink(b, .alternate, .{ .active = .{ .x = 7, .y = 2 } }, null, null);
             }
         }.check,
     );

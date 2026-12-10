@@ -26,6 +26,12 @@
 //! mode the app reports server receipt through `ack`; in `.deadline` mode
 //! receipt is assumed after the smoothed echo round trip plus slack.
 //!
+//! No echo is not a mismatch for a prediction already on screen while the
+//! screen is exactly as it was when it last agreed with the predictions:
+//! nothing has arrived, so nothing was refused. Taking the text back then,
+//! only for a late echo to bring it again, shows as a jump. Such a
+//! prediction waits out `stall_hold_ns`; any change on screen ends the wait.
+//!
 //! Display is adaptive: nothing is drawn until the measured echo round trip
 //! is slow, or an echo stalls. Very slow links underline predictions.
 //!
@@ -73,6 +79,10 @@ const flag_low_ns = 100 * ms;
 const glitch_threshold_ns = 250 * ms;
 /// A prediction pending this long also underlines them.
 const glitch_flag_threshold_ns = 5000 * ms;
+/// With the screen unchanged since it last agreed with the predictions, one
+/// on screen is kept this long for a stalled echo before the missing echo
+/// counts against it.
+const stall_hold_ns = 2000 * ms;
 /// Quick confirmations needed to clear the glitch trigger.
 const glitch_repair_count = 10;
 /// Minimum spacing between confirmations that count toward repair.
@@ -118,6 +128,12 @@ const CellPrediction = struct {
     /// so from a cursor that echo may move. Confirms nothing and is judged
     /// only once the server has had it; until then nothing newer confirms.
     adrift: bool = false,
+    /// Which key predicted this (`Engine.keys`): typing order, also among
+    /// keys noted in one call.
+    order: u64 = 0,
+    /// The predicted cursor column that key started from, on this row:
+    /// where the real cursor rests once everything typed before it echoed.
+    from: terminal.size.CellCountInt = 0,
 
     fn reset(self: *CellPrediction) void {
         self.* = .{};
@@ -162,6 +178,17 @@ const CursorPrediction = struct {
     reached: bool = false,
     /// A later unmodeled input was sent after this cursor was predicted.
     superseded: bool = false,
+    /// Where this was before the last key moved it.
+    prev: ?Overlay.Pos = null,
+    /// The direction of that move along the row, or 0.
+    dir: i8 = 0,
+    /// The keys moving this changed direction (a delete after text, left
+    /// then right), so the real cursor comes by here before their echoes
+    /// are all in. Being here is then no sign of the echo: it counts as
+    /// reached only once the real cursor has been at `prev` (`departed`),
+    /// or the last key's own text shows.
+    turned: bool = false,
+    departed: bool = false,
 };
 
 const Row = struct {
@@ -459,6 +486,19 @@ pub const Engine = struct {
     /// observing its cursor move proves it has already echoed.
     line_nav_single: bool = false,
 
+    /// The screen when it last agreed with the predictions: at the first key
+    /// after idle, or when a key's echo showed up. While it still looks like
+    /// this, nothing more has been echoed or refused.
+    settled: ?Settled = null,
+    /// Input resumed in the middle of a synchronized update, whose half-drawn
+    /// screen is no baseline: `settled` is taken at the next finished frame.
+    unsettled: bool = false,
+    /// Keys handled so far, numbering each cell's `order`.
+    keys: u64 = 0,
+    /// Set by `cull` for its pass: predictions are on screen, one is past
+    /// its time, and the screen is still as `settled` saw it.
+    quiet: bool = false,
+
     /// The latest input the model doesn't account for: something the engine
     /// couldn't model, or input whose predictions were thrown away. Until
     /// the server has had it, its echo is still to come: what's typed
@@ -469,6 +509,16 @@ pub const Engine = struct {
     sent: ?Sent = null,
 
     const Sent = struct { noted_ns: u64, receipt: bool };
+
+    const Settled = struct {
+        text: u64,
+        cursor: Overlay.Pos,
+
+        fn of(t: *const terminal.Terminal) Settled {
+            const c = t.screens.active.cursor;
+            return .{ .text = screenHash(t), .cursor = .{ .x = c.x, .y = c.y } };
+        }
+    };
 
     const Span = struct {
         y: terminal.size.CellCountInt,
@@ -614,6 +664,8 @@ pub const Engine = struct {
             self.idle_cursor = .{ .x = real.x, .y = real.y };
             self.span = .{ .y = real.y, .lo = real.x, .hi = real.x };
             self.observeCursor(.{ .x = real.x, .y = real.y });
+            self.settled = if (syncing) null else .of(t);
+            self.unsettled = syncing;
         } else if (!syncing) {
             if (self.span) |sp| {
                 // The cursor went somewhere typing can't explain, e.g. the
@@ -725,6 +777,11 @@ pub const Engine = struct {
         t: *terminal.Terminal,
         now_ns: u64,
     ) Allocator.Error!void {
+        self.keys += 1;
+        const before = self.predictedPos(t);
+        const fresh = self.cursors.items.len == 0 or self.cursor().reached;
+        defer self.noteMove(before, fresh);
+
         // Anchor the floor where input resumes.
         if (self.floor == null) self.floor = self.predictedPos(t);
 
@@ -790,6 +847,25 @@ pub const Engine = struct {
         }
     }
 
+    /// Record how the key just handled moved the predicted cursor. `fresh`:
+    /// it started from a cursor the real one had reached.
+    fn noteMove(self: *Engine, before: Overlay.Pos, fresh: bool) void {
+        if (self.cursors.items.len == 0) return;
+        const c = self.cursor();
+        if (c.x == before.x and c.y == before.y) return;
+        if (fresh or c.y != before.y) {
+            c.dir = 0;
+            c.turned = false;
+        }
+        if (c.y == before.y) {
+            const dir: i8 = if (c.x > before.x) 1 else -1;
+            if (c.dir == -dir) c.turned = true;
+            c.dir = dir;
+        }
+        c.prev = before;
+        c.departed = false;
+    }
+
     /// Insert at the predicted cursor, shifting the rest of the row right.
     fn predictPrint(
         self: *Engine,
@@ -849,6 +925,8 @@ pub const Engine = struct {
             cell.resetWithOrig();
             cell.active = true;
             cell.adrift = adrift;
+            cell.order = self.keys;
+            cell.from = cur_x;
             cell.epoch = epoch;
             cell.noted_ns = now_ns;
             cell.receipt = self.note_receipt;
@@ -874,6 +952,8 @@ pub const Engine = struct {
         cell.replacement = cp;
         cell.confirms = true;
         cell.adrift = adrift;
+        cell.order = self.keys;
+        cell.from = cur_x;
         cell.pushOrig(actualAt(actual, cur_x));
 
         const cur = self.cursor();
@@ -946,6 +1026,8 @@ pub const Engine = struct {
             cell.receipt = self.note_receipt;
             cell.confirms = i == start;
             cell.adrift = adrift;
+            cell.order = self.keys;
+            cell.from = start + 1;
             cell.pushOrig(actualAt(actual, i));
             if (i + 1 >= cols) {
                 cell.unknown = true;
@@ -1091,6 +1173,8 @@ pub const Engine = struct {
     fn reset(self: *Engine) void {
         self.clearRows();
         self.cursors.clearRetainingCapacity();
+        self.settled = null;
+        self.unsettled = false;
         self.floor = null;
         self.high_water = null;
         self.line_nav = false;
@@ -1176,6 +1260,17 @@ pub const Engine = struct {
 
         self.updateTriggers();
 
+        if (self.unsettled) {
+            self.unsettled = false;
+            // Only a frame that left the cursor where this input started.
+            const real = t.screens.active.cursor;
+            if (self.idle_cursor) |p| {
+                if (real.x == p.x and real.y == p.y) self.settled = .of(t);
+            }
+        }
+        if (was_active) self.resettle(t);
+        self.quiet = self.stalled(t, now_ns);
+
         // One round-trip sample per pass: a burst confirmed together is one echo.
         var echo_age: ?u64 = null;
         defer {
@@ -1191,6 +1286,10 @@ pub const Engine = struct {
         // further left on the row. An older prediction still adrift holds
         // newer ones back the same way: they start from its cursor.
         const older = self.olderPending(t);
+        // Whether typed text past its time is held for a stalled echo.
+        var late = false;
+        // Whether the last key's own text showed up.
+        var tail = false;
 
         var i: usize = 0;
         while (i < self.rows.items.len) {
@@ -1209,7 +1308,7 @@ pub const Engine = struct {
                 else
                     null;
 
-                var validity = self.cellValidity(cell, cur, now_ns);
+                var validity = self.cellValidity(cell, cur, t, now_ns);
                 if (validity == .correct) {
                     const newer = if (older.awaited_epoch) |e| cell.epoch > e else false;
                     const behind = if (older.adrift_ns) |ns| cell.noted_ns > ns else false;
@@ -1236,6 +1335,7 @@ pub const Engine = struct {
                         }
                     },
                     .correct => {
+                        if (cell.order == self.keys) tail = true;
                         if (cell.epoch > self.confirmed_epoch) self.confirmed_epoch = cell.epoch;
                         // The server showed input here: the floor reaches it.
                         if (self.floor) |*f| {
@@ -1253,6 +1353,7 @@ pub const Engine = struct {
                     },
                     .correct_no_credit => cell.reset(),
                     .pending => {
+                        if (self.lateAcked(cell.noted_ns, cell.receipt, now_ns)) late = true;
                         const age = now_ns -| cell.noted_ns;
                         if (age >= glitch_flag_threshold_ns) {
                             self.glitch_trigger = glitch_repair_count * 2;
@@ -1284,8 +1385,12 @@ pub const Engine = struct {
         i = 0;
         while (i < self.cursors.items.len) {
             const c = &self.cursors.items[i];
-            if (!self.hasPendingCellsUpTo(t, c.epoch) and
-                real_cur.x == c.x and real_cur.y == c.y)
+            if (c.prev) |p| {
+                if (real_cur.x == p.x and real_cur.y == p.y) c.departed = true;
+            }
+            if (real_cur.x == c.x and real_cur.y == c.y and
+                (!c.turned or c.departed or tail) and
+                !self.hasPendingCellsUpTo(t, c.epoch))
             {
                 c.reached = true;
             }
@@ -1296,7 +1401,7 @@ pub const Engine = struct {
         }
 
         if (self.cursors.items.len > 0 and
-            self.cursorValidity(self.cursor().*, t, now_ns) == .incorrect)
+            self.cursorValidity(self.cursor().*, t, now_ns, late) == .incorrect)
         {
             self.reset();
             return;
@@ -1304,7 +1409,7 @@ pub const Engine = struct {
 
         i = 0;
         while (i < self.cursors.items.len) {
-            if (self.cursorValidity(self.cursors.items[i], t, now_ns) != .pending) {
+            if (self.cursorValidity(self.cursors.items[i], t, now_ns, late) != .pending) {
                 _ = self.cursors.orderedRemove(i);
             } else i += 1;
         }
@@ -1327,6 +1432,7 @@ pub const Engine = struct {
         if (was_active and !self.active()) {
             const real = t.screens.active.cursor;
             self.idle_cursor = .{ .x = real.x, .y = real.y };
+            self.settled = null;
         }
     }
 
@@ -1412,6 +1518,7 @@ pub const Engine = struct {
         self: *const Engine,
         cell: *const CellPrediction,
         actual: ?u21,
+        t: *const terminal.Terminal,
         now_ns: u64,
     ) Validity {
         if (!cell.active) return .inactive;
@@ -1431,25 +1538,130 @@ pub const Engine = struct {
         }
 
         if (cell.unknown) return .correct_no_credit;
+        const held = self.quiet and cell.epoch <= self.confirmed_epoch and
+            now_ns < cell.noted_ns + stall_hold_ns;
         if (sameText(cur, cell.replacement)) {
-            return if (isBlank(cell.replacement) or cell.origContains(cell.replacement))
-                .correct_no_credit
-            else
-                .correct;
+            if (!cell.origContains(cell.replacement)) {
+                return if (isBlank(cell.replacement)) .correct_no_credit else .correct;
+            }
+            // The cell read the same before the key (a space, text already
+            // there), so only the cursor shows its echo. Until the cursor
+            // gets there it waits, and keeps the cursor with it.
+            return if (held and self.cursorAhead(t, cell.epoch)) .pending else .correct_no_credit;
         }
+        // Nothing was written here, so the echo may only be late.
+        if (held and !cell.orig_overflow and cell.origContains(cur)) return .pending;
         return .incorrect;
     }
 
+    /// Whether the cursor typing left in `epoch` is still ahead of the real one.
+    fn cursorAhead(self: *const Engine, t: *const terminal.Terminal, epoch: u64) bool {
+        const real = t.screens.active.cursor;
+        for (self.cursors.items) |c| {
+            if (c.epoch == epoch) return real.x != c.x or real.y != c.y;
+        }
+        return false;
+    }
+
+    /// A key's echo showing up means the screen is current again. It shows
+    /// in its own cell reading as predicted where it didn't before (the
+    /// blank a delete leaves counts), or, for a key that changes no text (a
+    /// space over a blank, text already there, an arrow), in the cursor
+    /// alone. Echo comes in typing order, so only matches before the first
+    /// key visibly missing count, and the real cursor has to agree with
+    /// them: it rests where the earliest key not yet echoed starts from.
+    /// That is the first one visibly missing, or a key before it that
+    /// changes no text, typed after everything that has shown up.
+    fn resettle(self: *Engine, t: *const terminal.Terminal) void {
+        const real = t.screens.active.cursor;
+
+        // The first key visibly missing, and where it starts from.
+        var missing: u64 = std.math.maxInt(u64);
+        var start: ?Overlay.Pos = null;
+        for (self.rows.items) |row| {
+            if (row.y >= t.rows) continue;
+            const actual = rowCells(t, row.y) orelse continue;
+            for (row.cells, 0..) |cell, x| {
+                if (!cell.active or cell.unknown or x >= actual.len) continue;
+                if (sameText(actual[x].codepoint(), cell.replacement)) continue;
+                if (cell.order < missing) {
+                    missing = cell.order;
+                    start = .{ .x = cell.from, .y = row.y };
+                }
+            }
+        }
+
+        // Before it: the latest key whose echo shows, and the latest key
+        // changing no text that starts at the real cursor. Keys are
+        // numbered from 1.
+        var echoed: u64 = 0;
+        var silent: u64 = 0;
+        for (self.rows.items) |row| {
+            if (row.y >= t.rows) continue;
+            const actual = rowCells(t, row.y) orelse continue;
+            for (row.cells, 0..) |cell, x| {
+                if (!cell.active or cell.unknown or x >= actual.len) continue;
+                if (cell.order >= missing) continue;
+                if (!sameText(actual[x].codepoint(), cell.replacement)) continue;
+                if (cell.origContains(cell.replacement)) {
+                    if (cell.from == real.x and row.y == real.y) silent = @max(silent, cell.order);
+                } else if (cell.confirms and !cell.adrift) {
+                    echoed = @max(echoed, cell.order);
+                }
+            }
+        }
+
+        const rests = rests: {
+            if (silent > echoed) break :rests true;
+            if (start) |p| break :rests real.x == p.x and real.y == p.y;
+            // Nothing visibly missing: all the way.
+            if (self.cursors.items.len == 0) break :rests false;
+            const c = self.cursor();
+            break :rests real.x == c.x and real.y == c.y;
+        };
+        if (!rests) return;
+
+        if (echoed > 0) {
+            self.settled = .of(t);
+            return;
+        }
+        const s = &(self.settled orelse return);
+        if (real.x == s.cursor.x and real.y == s.cursor.y) return;
+        if (screenHash(t) == s.text) s.cursor = .{ .x = real.x, .y = real.y };
+    }
+
+    /// Whether predictions are on screen, one is past its time, and nothing
+    /// has changed since the screen last agreed with them.
+    fn stalled(self: *const Engine, t: *const terminal.Terminal, now_ns: u64) bool {
+        if (!self.srtt_trigger and self.glitch_trigger == 0) return false;
+        const settled = self.settled orelse return false;
+        const real = t.screens.active.cursor;
+        if (real.x != settled.cursor.x or real.y != settled.cursor.y) return false;
+        const overdue = overdue: {
+            for (self.rows.items) |row| {
+                for (row.cells) |cell| {
+                    if (cell.active and self.lateAcked(cell.noted_ns, cell.receipt, now_ns)) break :overdue true;
+                }
+            }
+            break :overdue false;
+        };
+        return overdue and screenHash(t) == settled.text;
+    }
+
+    /// `late`: typed text is held for a stalled echo. Echo comes in typing
+    /// order, so the cursor can't have arrived and isn't wrong yet.
     fn cursorValidity(
         self: *const Engine,
         c: CursorPrediction,
         t: *const terminal.Terminal,
         now_ns: u64,
+        late: bool,
     ) Validity {
         if (c.x >= t.cols or c.y >= t.rows) return .incorrect;
         if (!self.lateAcked(c.noted_ns, c.receipt, now_ns)) return .pending;
         const real = t.screens.active.cursor;
-        return if (real.x == c.x and real.y == c.y) .correct else .incorrect;
+        if (real.x == c.x and real.y == c.y) return .correct;
+        return if (late) .pending else .incorrect;
     }
 
     /// Whether the server has had input noted at `noted_ns` long enough
@@ -1634,6 +1846,8 @@ pub const Engine = struct {
 
     fn considerNoted(self: *const Engine, best: *?u64, noted_ns: u64, receipt: bool, now_ns: u64) void {
         if (self.lateAckTime(noted_ns, receipt)) |at| considerAt(best, at, now_ns);
+        // A held prediction is judged again when its hold runs out.
+        considerAt(best, noted_ns + stall_hold_ns, now_ns);
 
         if (self.glitch_trigger < glitch_repair_count) {
             considerAt(best, noted_ns + glitch_threshold_ns, now_ns);
@@ -1731,6 +1945,23 @@ fn actualAt(actual: ?[]const page.Cell, x: usize) u21 {
     const a = actual orelse return 0;
     if (x >= a.len) return 0;
     return a[x].codepoint();
+}
+
+/// The active screen's text, to tell whether anything arrived. Colors are
+/// left out, and a space reads as an empty cell: an animation that only
+/// recolors text, or a space echoed over a blank, moves nothing a
+/// prediction depends on.
+fn screenHash(t: *const terminal.Terminal) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    var y: terminal.size.CellCountInt = 0;
+    while (y < t.rows) : (y += 1) {
+        const cells = rowCells(t, y) orelse continue;
+        for (cells) |c| {
+            const cp = c.codepoint();
+            h = (h ^ (if (isBlank(cp)) 0 else cp)) *% 0x100000001b3;
+        }
+    }
+    return h;
 }
 
 fn hashOverlay(o: *const Overlay) u64 {
@@ -3285,4 +3516,589 @@ test "predict repeated backspace and retype on same cell retires promptly on ech
     r.s.nextSlice("b\x08 \x08c\x08 \x08d");
     try testing.expectEqualStrings("", try r.row(0, 50 * ms, &buf));
     try testing.expect(r.frame(50 * ms).overlay == null);
+}
+
+test "predict a stalled echo keeps drawn predictions in place" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+    try testing.expect(r.e.deadlineNs() < 200 * ms);
+
+    // The echo stalls for 600 ms on a fast link while "cde" is typed.
+    const t0: u64 = TestRig.settled_ns + ms;
+    for ("cde", 0..) |ch, i| _ = r.note(&.{ch}, t0 + i * 60 * ms);
+    var now = t0 + 130 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("    cde", try r.row(0, now, &buf));
+        try testing.expectEqual(@as(u16, 7), r.frame(now).overlay.?.cursor.?.x);
+    }
+
+    // It arrives: nothing was taken back, and the next key draws at once.
+    r.s.nextSlice("cde");
+    try testing.expectEqualStrings("", try r.row(0, t0 + 600 * ms, &buf));
+    _ = r.note("f", t0 + 610 * ms);
+    try testing.expectEqualStrings("       f", try r.row(0, t0 + 611 * ms, &buf));
+}
+
+test "predict a stalled echo keeps a typed command in place past Enter" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c", t0);
+    _ = r.note("\r", t0 + 60 * ms);
+    var now = t0 + 100 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("    c", try r.row(0, now, &buf));
+        try testing.expectEqual(@as(u16, 5), r.frame(now).overlay.?.cursor.?.x);
+    }
+
+    r.s.nextSlice("c\r\n$ ");
+    try testing.expect(r.frame(t0 + 600 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a drawn prediction never echoed is taken back when the hold runs out" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    // Only wake when the engine asks to.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c", t0);
+    var now = t0 + ms;
+    var last = now;
+    while (r.e.active()) {
+        const f = r.frame(now);
+        if (now < t0 + stall_hold_ns) try testing.expect(f.overlay != null);
+        last = now;
+        now = f.next_deadline_ns orelse break;
+    }
+    try testing.expectEqual(t0 + stall_hold_ns, last);
+    try testing.expect(r.frame(last).overlay == null);
+}
+
+test "predict text written over a drawn prediction counts at the deadline" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c", t0);
+    r.s.nextSlice("x");
+    try testing.expectEqualStrings("    c", try r.row(0, t0 + 20 * ms, &buf));
+    try testing.expectEqualStrings("", try r.row(0, t0 + 200 * ms, &buf));
+    try testing.expect(!r.e.active());
+}
+
+test "predict a command that scrolled away is not held on the new prompt" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("\x1b[3;1H$ ", "ab");
+
+    // On the last row, "c" and Enter go out before either echoes. Their
+    // echo, the output and the next prompt then arrive together: the row
+    // "c" was predicted on is the new prompt, blank where "c" would be.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c", t0);
+    _ = r.note("\r", t0 + 30 * ms);
+    r.s.nextSlice("c\r\nout\r\n$ ");
+    _ = r.frame(t0 + 40 * ms);
+    try testing.expect(r.frame(t0 + 200 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a stalled echo keeps the cursor past a typed space" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    // A space reads the same before and after: only the cursor shows it.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note(" ", t0);
+    var now = t0 + 20 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqual(@as(u16, 5), r.frame(now).overlay.?.cursor.?.x);
+    }
+    r.s.nextSlice(" ");
+    try testing.expect(r.frame(t0 + 600 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict an echoed space is not held" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c ", t0);
+    r.s.nextSlice("c ");
+    _ = r.frame(t0 + 5 * ms);
+    _ = r.frame(t0 + 200 * ms);
+    try testing.expect(!r.e.active());
+    try testing.expectEqual(@as(u32, 0), r.e.glitch_trigger);
+
+    // Alone and from idle, too.
+    const t1 = t0 + 1000 * ms;
+    _ = r.note(" ", t1);
+    r.s.nextSlice(" ");
+    _ = r.frame(t1 + 5 * ms);
+    _ = r.frame(t1 + 200 * ms);
+    try testing.expect(!r.e.active());
+    try testing.expectEqual(@as(u32, 0), r.e.glitch_trigger);
+}
+
+test "predict a stalled echo that arrives in pieces keeps the rest in place" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // "c" comes late and alone; "de" are still held behind it.
+    const t0: u64 = TestRig.settled_ns + ms;
+    for ("cde", 0..) |ch, i| _ = r.note(&.{ch}, t0 + i * 60 * ms);
+    try testing.expectEqualStrings("    cde", try r.row(0, t0 + 400 * ms, &buf));
+    r.s.nextSlice("c");
+    try testing.expectEqualStrings("     de", try r.row(0, t0 + 401 * ms, &buf));
+    try testing.expectEqualStrings("     de", try r.row(0, t0 + 500 * ms, &buf));
+    r.s.nextSlice("de");
+    try testing.expectEqualStrings("", try r.row(0, t0 + 501 * ms, &buf));
+}
+
+test "predict a stalled space keeps the cursor after the key before it echoes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // "c" and a space go out; only "c" comes back.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c", t0);
+    _ = r.note(" ", t0 + 30 * ms);
+    try testing.expectEqualStrings("    c", try r.row(0, t0 + 290 * ms, &buf));
+    r.s.nextSlice("c");
+    var now = t0 + 300 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqual(@as(u16, 6), r.frame(now).overlay.?.cursor.?.x);
+    }
+    r.s.nextSlice(" ");
+    try testing.expect(r.frame(t0 + 600 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a stalled delete stays deleted after the one before it echoes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "abc");
+
+    // Two deletes go out; the server's first erase comes back alone.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("\x7f", t0);
+    _ = r.note("\x7f", t0 + 30 * ms);
+    try testing.expectEqualStrings("   ..", try r.row(0, t0 + 290 * ms, &buf));
+    r.s.nextSlice("\x08 \x08");
+    var now = t0 + 300 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("   .", try r.row(0, now, &buf));
+        try testing.expectEqual(@as(u16, 3), r.frame(now).overlay.?.cursor.?.x);
+    }
+    r.s.nextSlice("\x08 \x08");
+    try testing.expect(r.frame(t0 + 600 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a later key matching by chance over a redraw holds nothing" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    // "x" and "y" go out. A redraw leaves x's cell blank, happens to put a
+    // "y" where y was predicted, and parks the cursor on another row.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("x", t0);
+    _ = r.note("y", t0 + 30 * ms);
+    r.s.nextSlice("\x1b[1;6Hy\x1b[2;1H");
+    _ = r.frame(t0 + 40 * ms);
+    try testing.expect(r.frame(t0 + 250 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict keys noted together keep their typing order over a redraw" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // "xy" in one call; only a chance "y" shows, with the cursor elsewhere.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("xy", t0);
+    r.s.nextSlice("\x1b[1;6Hy\x1b[2;1H");
+    _ = r.frame(t0 + 40 * ms);
+    try testing.expect(r.frame(t0 + 250 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+
+    // The first of two showing alone is its echo: the second stays.
+    r.s.nextSlice("\x1b[2J\x1b[H$ ");
+    const t1 = t0 + 3000 * ms;
+    _ = r.note("p", t1);
+    r.s.nextSlice("p");
+    _ = r.frame(t1 + 5 * ms);
+    const t2 = t1 + 1000 * ms;
+    _ = r.note("xy", t2);
+    r.s.nextSlice("x");
+    try testing.expectEqualStrings("    y", try r.row(0, t2 + 300 * ms, &buf));
+}
+
+test "predict the echo that confirms an epoch also holds what follows it" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // A new line is a new epoch: "abc" stays hidden until "a" echoes.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("\r", t0);
+    r.s.nextSlice("\r\n$ ");
+    _ = r.frame(t0 + 5 * ms);
+    const t1 = t0 + 1000 * ms;
+    _ = r.frame(t1 - ms);
+    for ("abc", 0..) |ch, i| _ = r.note(&.{ch}, t1 + i * 30 * ms);
+    try testing.expectEqualStrings("", try r.row(1, t1 + 90 * ms, &buf));
+    r.s.nextSlice("a");
+
+    // Then the echo stalls.
+    var now = t1 + 100 * ms;
+    while (now < t1 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("   bc", try r.row(1, now, &buf));
+    }
+    r.s.nextSlice("bc");
+    try testing.expectEqualStrings("", try r.row(1, t1 + 600 * ms, &buf));
+}
+
+test "predict a stalled key stays after the space before it echoes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // A space and "x" go out; only the space comes back, moving the cursor.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note(" ", t0);
+    _ = r.note("x", t0 + 30 * ms);
+    r.s.nextSlice(" ");
+    var now = t0 + 100 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("     x", try r.row(0, now, &buf));
+        try testing.expectEqual(@as(u16, 6), r.frame(now).overlay.?.cursor.?.x);
+    }
+    r.s.nextSlice("x");
+    try testing.expect(r.frame(t0 + 600 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a cursor typing cannot explain holds nothing" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    // "x" echoes, but the cursor goes to another row with "y" outstanding.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("x", t0);
+    _ = r.note("y", t0 + 30 * ms);
+    r.s.nextSlice("x\x1b[2;1H");
+    _ = r.frame(t0 + 40 * ms);
+    try testing.expect(r.frame(t0 + 250 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+    try testing.expect(r.e.settled == null);
+
+    // The cursor moves a column with neither letter echoed.
+    r.s.nextSlice("\x1b[2J\x1b[H$ ");
+    const t1 = t0 + 3000 * ms;
+    _ = r.note("p", t1);
+    r.s.nextSlice("p");
+    _ = r.frame(t1 + 5 * ms);
+    const t2 = t1 + 1000 * ms;
+    _ = r.note("x", t2);
+    _ = r.note("y", t2 + 30 * ms);
+    r.s.nextSlice("\x1b[C");
+    _ = r.frame(t2 + 40 * ms);
+    try testing.expect(r.frame(t2 + 250 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict an erase that landed is not counted as an echo again" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "abc");
+
+    // Two deletes; the first erase lands after its time and is held as the
+    // baseline for the second.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("\x7f", t0);
+    _ = r.note("\x7f", t0 + 30 * ms);
+    _ = r.frame(t0 + 290 * ms);
+    r.s.nextSlice("\x08 \x08");
+    try testing.expectEqualStrings("   .", try r.row(0, t0 + 300 * ms, &buf));
+    try testing.expect(!r.e.rows.items[0].cells[4].active);
+
+    // A later redraw is not the second erase.
+    r.s.nextSlice("\x1b[3;1Hstat\x1b[1;5H");
+    try testing.expectEqualStrings("", try r.row(0, t0 + 320 * ms, &buf));
+    try testing.expect(!r.e.active());
+}
+
+test "predict a stalled word stays after the word before it echoes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // "c d" goes out; only "c" comes back, leaving the cursor before the
+    // space, not at "d".
+    const t0: u64 = TestRig.settled_ns + ms;
+    for ("c d", 0..) |ch, i| _ = r.note(&.{ch}, t0 + i * 30 * ms);
+    r.s.nextSlice("c");
+    var now = t0 + 100 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("      d", try r.row(0, now, &buf));
+        try testing.expectEqual(@as(u16, 7), r.frame(now).overlay.?.cursor.?.x);
+    }
+    r.s.nextSlice(" d");
+    try testing.expect(r.frame(t0 + 600 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a trailing space does not hold the cursor on a line left behind" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    // "x" and a space go out; the application echoes "x" and moves on.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("x", t0);
+    _ = r.note(" ", t0 + 30 * ms);
+    r.s.nextSlice("x\r\n");
+    _ = r.frame(t0 + 40 * ms);
+    try testing.expect(r.frame(t0 + 250 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict a silent key explains the cursor only after what has echoed" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    r.typeAfter("$ ", "ab");
+
+    // " xy" goes out. A redraw puts an "x" where x was predicted but leaves
+    // the cursor before the space: the two can't both be echoes.
+    const t0: u64 = TestRig.settled_ns + ms;
+    for (" xy", 0..) |ch, i| _ = r.note(&.{ch}, t0 + i * 30 * ms);
+    r.s.nextSlice("\x1b[1;6Hx\x1b[1;5H");
+    _ = r.frame(t0 + 70 * ms);
+    try testing.expect(r.frame(t0 + 300 * ms).overlay == null);
+    try testing.expect(!r.e.active());
+}
+
+test "predict typing mid synchronized output is held against the finished frame" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 20 * ms, &buf);
+    _ = try r.row(0, 300 * ms, &buf);
+    try testing.expect(!r.e.active());
+
+    // The application clears the row inside a synchronized update, "b" is
+    // typed, and the row is back before the frame is published.
+    r.s.nextSlice("\x1b[?2026h\x1b[1;1H\x1b[2K");
+    const t0: u64 = 310 * ms;
+    _ = r.note("b", t0);
+    r.s.nextSlice("$ a\x1b[?2026l");
+
+    // The echo stalls: the screen shown never changed.
+    var now = t0 + 5 * ms;
+    while (now < t0 + 600 * ms) : (now += 20 * ms) {
+        try testing.expectEqualStrings("   b", try r.row(0, now, &buf));
+    }
+    r.s.nextSlice("b");
+    try testing.expectEqualStrings("", try r.row(0, t0 + 600 * ms, &buf));
+}
+
+test "predict a space and a delete are not replayed by their echoes" {
+    var r: TestRig = undefined;
+    try r.init(.acked);
+    defer r.deinit();
+    r.slowLink();
+    r.typeAfter("$ ", "ab");
+
+    // Typed back to back: the cursor ends where the real one already is.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note(" ", t0);
+    _ = r.note("\x7f", t0 + 80 * ms);
+    try testing.expect(r.frame(t0 + 90 * ms).overlay == null);
+
+    // The space echoes: the real cursor steps right, the one shown stays.
+    _ = r.e.ack(t0, 0, t0 + 170 * ms);
+    r.s.nextSlice(" ");
+    try testing.expectEqual(@as(u16, 4), r.frame(t0 + 175 * ms).overlay.?.cursor.?.x);
+
+    // The delete echoes: the real cursor is back.
+    _ = r.e.ack(t0 + 80 * ms, 0, t0 + 250 * ms);
+    r.s.nextSlice("\x08 \x08");
+    try testing.expect(r.frame(t0 + 255 * ms).overlay == null);
+    _ = r.frame(t0 + 400 * ms);
+    try testing.expect(!r.e.active());
+}
+
+test "predict keys that cancel out are not replayed by their echoes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // A letter and a delete: its echo stays covered, the cursor stays put.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("x", t0);
+    _ = r.note("\x7f", t0 + 80 * ms);
+    try testing.expect(r.frame(t0 + 90 * ms).overlay == null);
+    r.s.nextSlice("x");
+    try testing.expectEqualStrings("    .", try r.row(0, t0 + 300 * ms, &buf));
+    try testing.expectEqual(@as(u16, 4), r.frame(t0 + 300 * ms).overlay.?.cursor.?.x);
+    r.s.nextSlice("\x08 \x08");
+    try testing.expect(r.frame(t0 + 380 * ms).overlay == null);
+    _ = r.frame(t0 + 2000 * ms);
+    try testing.expect(!r.e.active());
+
+    // Left then right.
+    const t1 = t0 + 3000 * ms;
+    _ = r.note("\x1b[D", t1);
+    _ = r.note("\x1b[C", t1 + 80 * ms);
+    try testing.expect(r.frame(t1 + 90 * ms).overlay == null);
+    r.s.nextSlice("\x08");
+    try testing.expectEqual(@as(u16, 4), r.frame(t1 + 300 * ms).overlay.?.cursor.?.x);
+    r.s.nextSlice("\x1b[C");
+    try testing.expect(r.frame(t1 + 380 * ms).overlay == null);
+}
+
+test "predict a correction typed after a word is not replayed by its echoes" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "ab");
+
+    // "cd" and a delete go out before anything echoes. The echo of "c"
+    // puts the real cursor where the delete will leave it.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("c", t0);
+    _ = r.note("d", t0 + 40 * ms);
+    _ = r.note("\x7f", t0 + 80 * ms);
+    try testing.expectEqualStrings("    c", try r.row(0, t0 + 90 * ms, &buf));
+    r.s.nextSlice("c");
+    try testing.expectEqualStrings("", try r.row(0, t0 + 300 * ms, &buf));
+
+    // "d" echoes: it stays covered and the cursor stays put.
+    r.s.nextSlice("d");
+    try testing.expectEqualStrings("     .", try r.row(0, t0 + 340 * ms, &buf));
+    try testing.expectEqual(@as(u16, 5), r.frame(t0 + 340 * ms).overlay.?.cursor.?.x);
+    r.s.nextSlice("\x08 \x08");
+    try testing.expect(r.frame(t0 + 380 * ms).overlay == null);
+}
+
+test "predict a replaced character that echoed releases the cursor" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    r.typeAfter("$ ", "abc");
+
+    // Delete, then "d": the cursor ends where the real one already is.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("\x7f", t0);
+    _ = r.note("d", t0 + 40 * ms);
+    _ = r.frame(t0 + 50 * ms);
+
+    // Both echoes arrive together: "d" showing proves the edit is in.
+    r.s.nextSlice("\x08 \x08d");
+    try testing.expect(r.frame(t0 + 300 * ms).overlay == null);
+
+    // Output that moves the cursor before the deadline is not overridden.
+    r.s.nextSlice("\x1b[2;1H");
+    try testing.expect(r.frame(t0 + 320 * ms).overlay == null);
+}
+
+test "predict a synchronized repaint that moves the cursor away is no baseline" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    r.s.nextSlice("a");
+    _ = try r.row(0, 20 * ms, &buf);
+    _ = try r.row(0, 300 * ms, &buf);
+    try testing.expect(!r.e.active());
+
+    // "b" is typed inside a synchronized update that ends with the cursor
+    // on another row.
+    r.s.nextSlice("\x1b[?2026h");
+    const t0: u64 = 310 * ms;
+    _ = r.note("b", t0);
+    r.s.nextSlice("\x1b[2;1H\x1b[?2026l");
+    _ = r.frame(t0 + 5 * ms);
+    try testing.expect(r.frame(t0 + 250 * ms).overlay == null);
+    try testing.expect(!r.e.active());
 }

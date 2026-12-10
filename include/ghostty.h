@@ -1723,22 +1723,64 @@ GHOSTTY_API bool ghostty_surface_scrollback_capture(ghostty_surface_t,
                                                     ghostty_surface_restoration_s*);
 // Bytes written to the surface's pty that the terminal has parsed so far.
 GHOSTTY_API uint64_t ghostty_surface_parsed_bytes(ghostty_surface_t);
-// ROOTSHELL FROZEN-ABI (id=embedded-snapshot-replay): only append fields.
-// Turns a binary terminal snapshot (the GHOSTSNP format) into VT bytes that
-// rebuild that terminal in a fresh surface. `ptr` holds the replay, then any
-// input the snapshot's parser had only partly read; free it with
-// ghostty_surface_free_dump(ptr, len). `consumed` is how much of the source
-// the snapshot took. The surface must be `cols` by `rows` before the bytes are
-// written. False if the source is not one complete snapshot. Needs no surface.
+
+// ROOTSHELL BEGIN FROZEN-ABI (id=embedded-snapshot-restore): only append.
+// Restore a terminal sent in the binary snapshot format (GHOSTSNP) straight
+// into a surface as its bytes arrive. Feed whatever the transport delivers:
+// the restore says when the screen can be shown and where the snapshot ends.
+// A snapshot it can't decode (a later format, damage) is skipped: it finishes
+// without becoming READY, and the output after it can still be shown.
+typedef void* ghostty_snapshot_restore_t;
+typedef enum {
+  // More bytes are needed.
+  GHOSTTY_SNAPSHOT_RESTORE_MORE = 0,
+  // The screen is decoded: apply it to a surface or discard it.
+  GHOSTTY_SNAPSHOT_RESTORE_READY = 1,
+  // The snapshot ended; `trailing` is what followed it.
+  GHOSTTY_SNAPSHOT_RESTORE_FINISHED = 2,
+  // Not framed as a snapshot; the stream can't be read on.
+  GHOSTTY_SNAPSHOT_RESTORE_FAILED = 3,
+} ghostty_snapshot_restore_state_e;
 typedef struct {
-  const char* GHOSTTY_NULL_UNSPECIFIED ptr;
-  uintptr_t len;
-  uintptr_t consumed;
+  ghostty_snapshot_restore_state_e state;
+  // The snapshot's grid, from READY on.
   uint16_t cols;
   uint16_t rows;
-} ghostty_snapshot_replay_s;
-GHOSTTY_API bool ghostty_snapshot_replay(const uint8_t*, uintptr_t,
-                                         ghostty_snapshot_replay_s*);
+  // How much scrollback each screen will have once it has all arrived.
+  uint64_t history_rows_primary;
+  uint64_t history_rows_alternate;
+  // FINISHED only: the bytes fed past the end of the snapshot. Owned by the
+  // restore, valid until it is fed again or freed.
+  const uint8_t* GHOSTTY_NULL_UNSPECIFIED trailing;
+  uintptr_t trailing_len;
+} ghostty_snapshot_restore_s;
+typedef enum {
+  GHOSTTY_SNAPSHOT_APPLY_APPLIED = 0,
+  // The surface's grid is not the snapshot's and force was false.
+  GHOSTTY_SNAPSHOT_APPLY_GRID = 1,
+  // This surface can't take a snapshot.
+  GHOSTTY_SNAPSHOT_APPLY_REFUSED = 2,
+} ghostty_snapshot_apply_e;
+// The surface is the one the snapshot is meant for, if there is one yet: its
+// image storage limit decides which of the snapshot's images are kept. With
+// a surface, call from its API thread.
+GHOSTTY_API ghostty_snapshot_restore_t GHOSTTY_NULLABLE ghostty_snapshot_restore_new(
+    ghostty_surface_t GHOSTTY_NULLABLE);
+GHOSTTY_API void ghostty_snapshot_restore_free(ghostty_snapshot_restore_t GHOSTTY_NULLABLE);
+// The surface is the one the snapshot was applied to, or NULL before that
+// and after a discard. With a surface, call from its API thread.
+GHOSTTY_API void ghostty_snapshot_restore_feed(ghostty_snapshot_restore_t,
+                                               ghostty_surface_t GHOSTTY_NULLABLE,
+                                               const uint8_t* GHOSTTY_NULLABLE,
+                                               uintptr_t,
+                                               ghostty_snapshot_restore_s*);
+GHOSTTY_API ghostty_snapshot_apply_e ghostty_surface_apply_snapshot(
+    ghostty_surface_t, ghostty_snapshot_restore_t, bool force);
+GHOSTTY_API void ghostty_snapshot_restore_discard(ghostty_snapshot_restore_t);
+// The grid of the terminal the surface draws, without waiting. False when
+// the terminal is busy or has no size yet.
+GHOSTTY_API bool ghostty_surface_terminal_grid(ghostty_surface_t, uint16_t*, uint16_t*);
+// ROOTSHELL END FROZEN-ABI (id=embedded-snapshot-restore)
 
 #ifdef __APPLE__
 GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);

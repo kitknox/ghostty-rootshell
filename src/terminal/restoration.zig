@@ -127,62 +127,6 @@ pub fn writeSnapshot(
     return range;
 }
 
-/// The replay of a binary snapshot (terminal/snapshot).
-pub const Replay = struct {
-    /// `writeSnapshot`'s bytes, then the input the snapshot's parser had
-    /// only partly read. Owned by the caller.
-    bytes: [:0]u8,
-
-    /// Source bytes used, up to and including the FINISH record. A
-    /// transport's own bytes follow.
-    consumed: usize,
-
-    /// The grid the snapshot was taken at. The replay addresses rows on a
-    /// screen of this size, so the target must have it before the bytes are
-    /// written.
-    cols: size.CellCountInt,
-    rows: size.CellCountInt,
-};
-
-/// The largest unfinished input a snapshot may carry: the largest built-in
-/// APC protocol buffer, as the snapshot decoder's own default.
-const max_replay_continuation = 65 * 1024 * 1024;
-
-/// Turn a binary snapshot into the bytes that rebuild its terminal in a fresh
-/// one, for an embedder that is sent a terminal in that format and shows it
-/// in a surface fed through the ordinary output path.
-pub fn replayFromSnapshot(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    source: []const u8,
-) !Replay {
-    var reader: std.Io.Reader = .fixed(source);
-    var decoded = try snapshot.decode(alloc, io, &reader, .{
-        .max_continuation_bytes = max_replay_continuation,
-    });
-    defer decoded.deinit(alloc);
-    const t = &decoded.terminal.?;
-
-    var aw: Writer.Allocating = .init(alloc);
-    errdefer aw.deinit();
-    if (try writeSnapshot(t, &aw) == null) {
-        // No primary screen to dump: the target still starts from a reset.
-        aw.clearRetainingCapacity();
-        try aw.writer.writeAll("\x1bc");
-    }
-    switch (decoded.continuation) {
-        .ground => {},
-        .bytes => |bytes| try aw.writer.writeAll(bytes),
-    }
-
-    return .{
-        .bytes = try aw.toOwnedSliceSentinel(0),
-        .consumed = reader.seek,
-        .cols = t.cols,
-        .rows = t.rows,
-    };
-}
-
 /// Dump the primary screen, scrollback included, as ANSI-styled text. Reads
 /// the primary screen even while the alternate one is active. Soft-wrapped
 /// lines are unwrapped so they re-wrap at any width. Returns false if there
@@ -1279,53 +1223,5 @@ test "restoration: the primary range is the primary dump" {
     try testing.expectEqualStrings(
         dump.written(),
         aw.written()[range.offset..][0..range.len],
-    );
-}
-
-test "restoration: a binary snapshot replays to the same terminal" {
-    const alloc = testing.allocator;
-    var t = try Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
-    defer t.deinit(alloc);
-    var s = t.vtStream();
-    defer s.deinit();
-    for (0..12) |i| {
-        var line: [32]u8 = undefined;
-        s.nextSlice(std.fmt.bufPrint(&line, "line {d}\r\n", .{i}) catch unreachable);
-    }
-    s.nextSlice("\x1b[1;32mgreen\x1b[0m a line long enough to wrap past the edge\r\n$ ");
-    s.nextSlice("\x1b[?2004h\x1b[?1h\x1b[?1049h\x1b[2;5Halt\x1b[?25l");
-
-    // The parser stopped inside a sequence: its start travels with the
-    // snapshot and the rest arrives as live output.
-    var encoded: Writer.Allocating = .init(alloc);
-    defer encoded.deinit();
-    try snapshot.encode(alloc, &encoded.writer, &t, .{ .continuation = .{ .bytes = "\x1b[3" } });
-    const snapshot_len = encoded.written().len;
-    try encoded.writer.writeAll("transport bytes");
-    s.nextSlice("\x1b[31mred");
-
-    const replay = try replayFromSnapshot(alloc, testing.io, encoded.written());
-    defer alloc.free(replay.bytes);
-    try testing.expectEqual(snapshot_len, replay.consumed);
-    try testing.expectEqual(@as(size.CellCountInt, 20), replay.cols);
-    try testing.expectEqual(@as(size.CellCountInt, 6), replay.rows);
-    try testing.expect(std.mem.startsWith(u8, replay.bytes, "\x1bc"));
-
-    var t2 = try Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 6 });
-    defer t2.deinit(alloc);
-    var s2 = t2.vtStream();
-    defer s2.deinit();
-    s2.nextSlice("\x1b[?1049h\x1b[2;4rspinner");
-    s2.nextSlice(replay.bytes);
-    s2.nextSlice("1mred");
-
-    try expectSameState(&t, &t2);
-}
-
-test "restoration: a damaged binary snapshot is refused" {
-    const alloc = testing.allocator;
-    try testing.expectError(
-        error.InvalidMagic,
-        replayFromSnapshot(alloc, testing.io, "GHOSTSNX\x01\x00"),
     );
 }

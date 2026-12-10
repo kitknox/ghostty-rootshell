@@ -3722,50 +3722,190 @@ pub const CAPI = struct {
     }
     // ROOTSHELL END FROZEN-ABI (id=embedded-restoration-snapshot)
 
-    // ROOTSHELL BEGIN FROZEN-ABI (id=embedded-snapshot-replay)
-    const SnapshotReplay = extern struct {
-        ptr: ?[*]const u8 = null,
-        len: usize = 0,
-        consumed: usize = 0,
-        cols: u16 = 0,
-        rows: u16 = 0,
+    // ROOTSHELL BEGIN FROZEN-ABI (id=embedded-snapshot-restore)
+    // Restore a terminal sent in upstream's binary snapshot format
+    // (terminal/snapshot) straight into a surface, as its bytes arrive. The
+    // embedder (rootshell, for a multiplexer server's panes) never frames the
+    // snapshot itself: it feeds what the transport delivers and is told when
+    // the screen can be shown and where the snapshot ends. reapply: this
+    // block, `Surface_snapshot.zig`, `terminal/snapshot_feed.zig` and the
+    // matching block in ghostty.h. See docs/tmux-control-mode-fork.md.
+    const SnapshotRestoreState = enum(c_int) {
+        more = 0,
+        ready = 1,
+        finished = 2,
+        failed = 3,
     };
 
-    /// Turn a binary terminal snapshot (terminal/snapshot) into VT bytes that
-    /// rebuild that terminal in a fresh surface, for an embedder that is sent
-    /// a terminal in that format and shows it in a surface it feeds itself.
-    /// `ptr` holds the replay followed by any input the snapshot's parser had
-    /// only partly read, so the output that follows the snapshot continues
-    /// from it; free it with ghostty_surface_free_dump(ptr, len). `consumed`
-    /// is how much of the source the snapshot took: the rest belongs to its
-    /// transport. `cols` and `rows` are the grid the surface must have before
-    /// the bytes are written. Returns false, leaving `out` zeroed, if the
-    /// source is not one complete snapshot. Needs no surface; callable from
-    /// any thread.
-    export fn ghostty_snapshot_replay(
-        ptr: [*]const u8,
-        len: usize,
-        out: *SnapshotReplay,
-    ) bool {
-        out.* = .{};
-        const replay = terminal.restoration.replayFromSnapshot(
-            global.alloc(),
-            global.io(),
-            ptr[0..len],
-        ) catch |err| {
-            log.warn("error replaying a snapshot err={}", .{err});
-            return false;
-        };
-        out.* = .{
-            .ptr = replay.bytes.ptr,
-            .len = replay.bytes.len,
-            .consumed = replay.consumed,
-            .cols = replay.cols,
-            .rows = replay.rows,
-        };
-        return true;
+    const SnapshotRestoreStatus = extern struct {
+        state: SnapshotRestoreState = .more,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        history_rows_primary: u64 = 0,
+        history_rows_alternate: u64 = 0,
+        trailing: ?[*]const u8 = null,
+        trailing_len: usize = 0,
+    };
+
+    const SnapshotRestore = struct {
+        feeder: terminal.SnapshotFeeder,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        history_rows_primary: u64 = 0,
+        history_rows_alternate: u64 = 0,
+
+        fn status(self: *const SnapshotRestore) SnapshotRestoreStatus {
+            var result: SnapshotRestoreStatus = .{
+                .cols = self.cols,
+                .rows = self.rows,
+                .history_rows_primary = self.history_rows_primary,
+                .history_rows_alternate = self.history_rows_alternate,
+            };
+            switch (self.feeder.phase) {
+                .prefix, .history, .discard, .skip => {},
+                .ready => result.state = .ready,
+                .failed => result.state = .failed,
+                .finished => {
+                    const trailing = self.feeder.trailing();
+                    result.state = .finished;
+                    result.trailing = trailing.ptr;
+                    result.trailing_len = trailing.len;
+                },
+            }
+            return result;
+        }
+    };
+
+    /// The largest unfinished input a snapshot may carry: the largest
+    /// built-in APC protocol buffer, as the snapshot decoder's own default.
+    const max_snapshot_continuation = 65 * 1024 * 1024;
+
+    /// Start restoring one snapshot. `surface` is the one it is meant for,
+    /// if there is one yet: the snapshot's images are decoded within that
+    /// surface's image storage limit, so the same ones are kept as if it had
+    /// received them itself. Trimming to the limit afterwards would not do:
+    /// an image too big for the budget is skipped while decoding, but evicts
+    /// the ones before it when the budget is applied later. Without a
+    /// surface the limit is a new terminal's. With one, call from its API
+    /// thread. Null only when out of memory. Free it with
+    /// ghostty_snapshot_restore_free.
+    export fn ghostty_snapshot_restore_new(surface: ?*Surface) ?*SnapshotRestore {
+        const image_limit: ?usize = if (surface) |s| limit: {
+            // The config is replaced under this mutex.
+            const state = &s.core_surface.renderer_state;
+            state.mutex.lockUncancelable(global.io());
+            defer state.mutex.unlock(global.io());
+            break :limit s.core_surface.io.config.image_storage_limit;
+        } else null;
+
+        const alloc = global.alloc();
+        const restore = alloc.create(SnapshotRestore) catch return null;
+        restore.* = .{ .feeder = .init(alloc, global.io(), .{
+            .max_continuation_bytes = max_snapshot_continuation,
+            .compress_history = true,
+            .kitty_image_storage_limit = image_limit,
+        }) };
+        return restore;
     }
-    // ROOTSHELL END FROZEN-ABI (id=embedded-snapshot-replay)
+
+    export fn ghostty_snapshot_restore_free(restore_: ?*SnapshotRestore) void {
+        const restore = restore_ orelse return;
+        restore.feeder.deinit();
+        global.alloc().destroy(restore);
+    }
+
+    /// Give the restore the next bytes of the stream, in pieces of any size,
+    /// and report where it stands:
+    ///
+    ///   * `more`: it needs more bytes.
+    ///   * `ready`: the screen is decoded (`cols`, `rows`). Show it with
+    ///     ghostty_surface_apply_snapshot or give up on it with
+    ///     ghostty_snapshot_restore_discard; until then bytes are only kept.
+    ///   * `finished`: the snapshot ended. `trailing` is what followed it in
+    ///     the bytes fed, which belongs to the transport; it is valid until
+    ///     the restore is fed again or freed.
+    ///   * `failed`: the bytes are not framed as a snapshot. The stream
+    ///     can't be read on from here.
+    ///
+    /// A snapshot that is framed right but can't be decoded, such as one in
+    /// a later format, is skipped: it finishes without ever being `ready`,
+    /// and the embedder shows the output that follows on a cleared screen.
+    /// Damage after `ready` keeps what was restored and skips the rest.
+    ///
+    /// `surface` is the one the snapshot was applied to: history and image
+    /// pixels go into it as they complete. Pass null before that and after a
+    /// discard. With a surface, call from its API thread. An empty feed is
+    /// fine and only lets buffered bytes through, such as right after the
+    /// apply.
+    export fn ghostty_snapshot_restore_feed(
+        restore: *SnapshotRestore,
+        surface: ?*Surface,
+        ptr: ?[*]const u8,
+        len: usize,
+        out: *SnapshotRestoreStatus,
+    ) void {
+        const feeder = &restore.feeder;
+        feed: {
+            if (len > 0) feeder.feed((ptr orelse break :feed)[0..len]) catch break :feed;
+            if (feeder.phase == .prefix) {
+                if (feeder.ready() catch break :feed) {
+                    const decoded = feeder.result().?;
+                    const t = &decoded.terminal.?;
+                    restore.cols = t.cols;
+                    restore.rows = t.rows;
+                    restore.history_rows_primary = decoded.history_rows.get(.primary) orelse 0;
+                    restore.history_rows_alternate = decoded.history_rows.get(.alternate) orelse 0;
+                }
+            }
+            if (surface) |s| {
+                CoreSurface.snapshot_restore.history(&s.core_surface, feeder) catch break :feed;
+            } else if (feeder.phase == .discard) {
+                while (feeder.step(null) catch break :feed) |_| {}
+            }
+            // A snapshot that didn't decode is stepped over by its framing.
+            _ = feeder.skip() catch break :feed;
+        }
+        out.* = restore.status();
+    }
+
+    /// Show the decoded screen in `surface`, replacing its terminal, and
+    /// bring its parser to where the sender's was. Returns 0 when applied.
+    /// Returns 1, changing nothing, when the surface's grid differs from the
+    /// snapshot's and `force` is false: resize the surface and call again, or
+    /// force it and lose the scrollback that only fits the snapshot's width.
+    /// Returns 2 when this surface can't take a snapshot at all. Call from
+    /// the surface's API thread, then feed again.
+    export fn ghostty_surface_apply_snapshot(
+        surface: *Surface,
+        restore: *SnapshotRestore,
+        force: bool,
+    ) CoreSurface.snapshot_restore.ApplyResult {
+        return CoreSurface.snapshot_restore.apply(&surface.core_surface, &restore.feeder, force);
+    }
+
+    /// Restore nothing: later feeds only find the end of the snapshot, so
+    /// the output after it can still be read.
+    export fn ghostty_snapshot_restore_discard(restore: *SnapshotRestore) void {
+        restore.feeder.discard();
+    }
+
+    /// The grid of the terminal the surface draws, without waiting: false
+    /// when the terminal is busy or has no size yet. For checking that a
+    /// resize the embedder asked for has been applied.
+    export fn ghostty_surface_terminal_grid(
+        surface: *Surface,
+        cols: *u16,
+        rows: *u16,
+    ) bool {
+        const core_surface = &surface.core_surface;
+        if (!core_surface.renderer_state.mutex.tryLock()) return false;
+        defer core_surface.renderer_state.mutex.unlock(global.io());
+        const t = core_surface.renderer_state.terminal;
+        cols.* = t.cols;
+        rows.* = t.rows;
+        return t.cols > 0 and t.rows > 0;
+    }
+    // ROOTSHELL END FROZEN-ABI (id=embedded-snapshot-restore)
 
     /// Returns true if the terminal's alternate screen is currently active
     /// (e.g., a TUI app like vim/helix is running). Used by the iOS app to

@@ -963,6 +963,10 @@ pub fn initWithOptions(
 // reapply: if this conflicts on rebase, keep the import + the two pub aliases;
 // the bodies live in Surface_tmux.zig. See docs/tmux-control-mode-fork.md.
 const tmux_reconcile = @import("Surface_tmux.zig");
+
+// ROOTSHELL (id=embedded-snapshot-restore): the surface side of restoring a
+// binary snapshot lives in a sidecar too.
+pub const snapshot_restore = @import("Surface_snapshot.zig");
 pub const TmuxReconcileOp = tmux_reconcile.TmuxReconcileOp;
 pub const TmuxReconcilePayload = tmux_reconcile.TmuxReconcilePayload;
 // ROOTSHELL-TMUX END (id=surface-reconcile-extracted)

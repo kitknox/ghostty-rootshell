@@ -1175,7 +1175,7 @@ test "queueWrite batch hex round-trips to input" {
     try testing.expectEqual(@as(usize, 3), std.mem.count(u8, batch, "\n"));
 
     // Decode every hex pair back and compare against the input.
-    var decoded: std.ArrayListUnmanaged(u8) = .empty;
+    var decoded: std.ArrayList(u8) = .empty;
     defer decoded.deinit(alloc);
     var lines = std.mem.splitScalar(u8, batch, '\n');
     while (lines.next()) |line| {
@@ -1376,7 +1376,12 @@ test "tmux relay: WriteReq allocates for large commands" {
     const SurfaceWriteReq = apprt.surface.Message.WriteReq;
 
     // Construct a send-keys command larger than 255 bytes
-    const large_cmd: []const u8 = "send-keys -H -t %12345 " ++ "41 " ** 100 ++ "\n";
+    const keys: [3 * 100]u8 = comptime keys: {
+        var buf: [3 * 100]u8 = undefined;
+        for (0..100) |i| @memcpy(buf[i * 3 ..][0..3], "41 ");
+        break :keys buf;
+    };
+    const large_cmd: []const u8 = "send-keys -H -t %12345 " ++ keys ++ "\n";
     const req = try SurfaceWriteReq.init(alloc, large_cmd);
     defer req.deinit();
     try testing.expect(req == .alloc);

@@ -181,7 +181,7 @@ pub fn extractWindowText(
     y: u32,
     coord_map: ?struct {
         alloc: Allocator,
-        map: *std.ArrayListUnmanaged(point.Coordinate),
+        map: *std.ArrayList(point.Coordinate),
     },
 ) !void {
     const end: size.CellCountInt = @min(window.right + 1, @as(size.CellCountInt, @intCast(cells_raw.len)));

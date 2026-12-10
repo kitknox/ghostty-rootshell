@@ -64,6 +64,7 @@ pub const must_draw_from_app_thread =
 test {
     _ = Runtime;
     _ = runtime;
+    _ = embedded;
     _ = action;
     _ = structs;
 }

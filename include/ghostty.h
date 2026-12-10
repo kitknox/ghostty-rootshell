@@ -54,6 +54,22 @@ typedef SSIZE_T ssize_t;
 #endif
 #endif
 
+// Pointers in this header are non-null unless marked otherwise, so importers
+// such as Swift can enforce it. GHOSTTY_NULLABLE marks a pointer that may be
+// null. GHOSTTY_NULL_UNSPECIFIED marks a field of a struct that callers
+// zero-initialize before libghostty fills it in. GHOSTTY_NONNULL is only needed
+// for nested pointers, which the default doesn't cover.
+#if defined(__clang__)
+  #define GHOSTTY_NONNULL _Nonnull
+  #define GHOSTTY_NULLABLE _Nullable
+  #define GHOSTTY_NULL_UNSPECIFIED _Null_unspecified
+  #pragma clang assume_nonnull begin
+#else
+  #define GHOSTTY_NONNULL
+  #define GHOSTTY_NULLABLE
+  #define GHOSTTY_NULL_UNSPECIFIED
+#endif
+
 // Return the terminal display-cell width for a Unicode codepoint.
 // Values match Ghostty core width handling: -1 invalid/control, 0 combining, 1 narrow, 2 wide.
 GHOSTTY_API int8_t ghostty_simd_codepoint_width(uint32_t codepoint);
@@ -93,9 +109,9 @@ typedef struct {
 // The payload for completing a clipboard read request. See
 // ghostty_surface_complete_clipboard_request.
 typedef struct {
-  const ghostty_clipboard_content_s *contents;
+  const ghostty_clipboard_content_s *GHOSTTY_NULLABLE contents;
   size_t contents_len;
-  const char *const *available;
+  const char *const GHOSTTY_NONNULL *GHOSTTY_NULLABLE available;
   size_t available_len;
   bool confirmed;
   bool remember;
@@ -105,11 +121,11 @@ typedef struct {
 // completion contents plus the information shown in the permission
 // prompt. See ghostty_runtime_confirm_read_clipboard_cb.
 typedef struct {
-  const ghostty_clipboard_content_s *contents;
+  const ghostty_clipboard_content_s *GHOSTTY_NULLABLE contents;
   size_t contents_len;
-  const char *const *available;
+  const char *const GHOSTTY_NONNULL *GHOSTTY_NULLABLE available;
   size_t available_len;
-  const char *name;
+  const char *GHOSTTY_NULLABLE name;
   bool can_remember;
 } ghostty_clipboard_confirm_s;
 
@@ -397,7 +413,7 @@ typedef struct {
   ghostty_input_mods_e mods;
   ghostty_input_mods_e consumed_mods;
   uint32_t keycode;
-  const char* text;
+  const char* GHOSTTY_NULLABLE text;
   uint32_t unshifted_codepoint;
   bool composing;
 } ghostty_input_key_s;
@@ -445,7 +461,7 @@ typedef struct {
 } ghostty_diagnostic_s;
 
 typedef struct {
-  const char* ptr;
+  const char* GHOSTTY_NULLABLE ptr;
   uintptr_t len;
   bool sentinel;
 } ghostty_string_s;
@@ -455,7 +471,7 @@ typedef struct {
   double tl_px_y;
   uint32_t offset_start;
   uint32_t offset_len;
-  const char* text;
+  const char* GHOSTTY_NULL_UNSPECIFIED text;
   uintptr_t text_len;
 } ghostty_text_s;
 
@@ -491,11 +507,11 @@ typedef struct {
 } ghostty_env_var_s;
 
 typedef struct {
-  void* nsview;
+  void* GHOSTTY_NULLABLE nsview;
 } ghostty_platform_macos_s;
 
 typedef struct {
-  void* uiview;
+  void* GHOSTTY_NULLABLE uiview;
 } ghostty_platform_ios_s;
 
 typedef union {
@@ -512,14 +528,14 @@ typedef enum {
 typedef struct {
   ghostty_platform_e platform_tag;
   ghostty_platform_u platform;
-  void* userdata;
+  void* GHOSTTY_NULLABLE userdata;
   double scale_factor;
   float font_size;
-  const char* working_directory;
-  const char* command;
-  ghostty_env_var_s* env_vars;
+  const char* GHOSTTY_NULLABLE working_directory;
+  const char* GHOSTTY_NULLABLE command;
+  ghostty_env_var_s* GHOSTTY_NULLABLE env_vars;
   size_t env_var_count;
-  const char* initial_input;
+  const char* GHOSTTY_NULLABLE initial_input;
   bool wait_after_command;
   bool use_external_io;
   bool initially_visible;
@@ -539,7 +555,7 @@ typedef struct {
 
 // config.Path
 typedef struct {
-  const char* path;
+  const char* GHOSTTY_NULL_UNSPECIFIED path;
   bool optional;
 } ghostty_config_path_s;
 
@@ -552,13 +568,13 @@ typedef struct {
 
 // config.ColorList
 typedef struct {
-  const ghostty_config_color_s* colors;
+  const ghostty_config_color_s* GHOSTTY_NULL_UNSPECIFIED colors;
   size_t len;
 } ghostty_config_color_list_s;
 
 // config.RepeatableCommand
 typedef struct {
-  const ghostty_command_s* commands;
+  const ghostty_command_s* GHOSTTY_NULL_UNSPECIFIED commands;
   size_t len;
 } ghostty_config_command_list_s;
 
@@ -605,7 +621,7 @@ typedef enum {
 } ghostty_target_tag_e;
 
 typedef union {
-  ghostty_surface_t surface;
+  ghostty_surface_t GHOSTTY_NULLABLE surface;
 } ghostty_target_u;
 
 typedef struct {
@@ -916,6 +932,14 @@ typedef struct {
   bool soft;
 } ghostty_action_reload_config_s;
 
+// apprt.action.WindowTheme
+typedef enum {
+  GHOSTTY_ACTION_WINDOW_THEME_CONFIG,
+  GHOSTTY_ACTION_WINDOW_THEME_SYSTEM,
+  GHOSTTY_ACTION_WINDOW_THEME_LIGHT,
+  GHOSTTY_ACTION_WINDOW_THEME_DARK,
+} ghostty_action_window_theme_e;
+
 // apprt.action.OpenUrlKind
 typedef enum {
   GHOSTTY_ACTION_OPEN_URL_KIND_UNKNOWN,
@@ -1063,6 +1087,7 @@ typedef enum {
   GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
   GHOSTTY_ACTION_RESIZE_WINDOW,
+  GHOSTTY_ACTION_SET_WINDOW_THEME,
   // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-action-enum): DO NOT REORDER (tag value).
   GHOSTTY_ACTION_TMUX_RECONCILE,
   // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-session-actions): append-only; order
@@ -1084,7 +1109,7 @@ typedef struct {
   uint64_t session_id;
   /// Session name. Borrowed: valid ONLY during the action callback — copy
   /// immediately. NOT NUL-terminated; use name_len. May be NULL when empty.
-  const uint8_t* name;
+  const uint8_t* GHOSTTY_NULLABLE name;
   uintptr_t name_len;
 } ghostty_action_tmux_session_changed_s;
 
@@ -1098,7 +1123,7 @@ typedef struct {
   /// Response body (raw block content). Borrowed: valid ONLY during the
   /// action callback — copy immediately. NOT NUL-terminated; use body_len.
   /// May be NULL when empty.
-  const uint8_t* body;
+  const uint8_t* GHOSTTY_NULLABLE body;
   uintptr_t body_len;
 } ghostty_action_tmux_command_response_s;
 
@@ -1145,6 +1170,7 @@ typedef union {
   ghostty_action_search_selected_s search_selected;
   ghostty_action_readonly_e readonly;
   ghostty_action_open_config_e open_config;
+  ghostty_action_window_theme_e set_window_theme;
   /// tmux control mode reconcile payload (opaque *TmuxReconcilePayload).
   /// Read via the ghostty_tmux_* accessor functions. Ownership transfers to
   /// the C consumer: the apprt does NOT auto-free it after the callback — the
@@ -1193,14 +1219,14 @@ typedef struct {
   uintptr_t pane_id;
   uintptr_t width;
   uintptr_t height;
-  void *viewer_terminal;
-  void *viewer_pane;
-  const void *layout;
-  const char *title;
+  void *GHOSTTY_NULL_UNSPECIFIED viewer_terminal;
+  void *GHOSTTY_NULL_UNSPECIFIED viewer_pane;
+  const void *GHOSTTY_NULL_UNSPECIFIED layout;
+  const char *GHOSTTY_NULL_UNSPECIFIED title;
   uintptr_t title_len;
-  const uintptr_t *window_ids;
+  const uintptr_t *GHOSTTY_NULL_UNSPECIFIED window_ids;
   uintptr_t window_ids_len;
-  const uintptr_t *pane_ids;
+  const uintptr_t *GHOSTTY_NULL_UNSPECIFIED pane_ids;
   uintptr_t pane_ids_len;
   // ROOTSHELL-TMUX: ensure_window display index (id=tmux-window-order)
   uintptr_t window_index;
@@ -1233,7 +1259,7 @@ GHOSTTY_API uintptr_t ghostty_tmux_reconcile_op_count(void*);
 GHOSTTY_API bool ghostty_tmux_reconcile_op(void*, uintptr_t, ghostty_tmux_op_s*);
 GHOSTTY_API void ghostty_tmux_reconcile_free(void*);
 GHOSTTY_API void ghostty_tmux_layout_info(const void*, ghostty_tmux_layout_info_s*);
-GHOSTTY_API const void* ghostty_tmux_layout_child(const void*, uintptr_t);
+GHOSTTY_API const void* GHOSTTY_NULLABLE ghostty_tmux_layout_child(const void*, uintptr_t);
 
 // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=ghostty-h-tmux-floating): a window
 // layout's floating panes (tmux 3.8+), read from the root layout a set_layout
@@ -1260,48 +1286,48 @@ GHOSTTY_API uintptr_t ghostty_tmux_layout_floating_count(const void*);
 // Back to front.
 GHOSTTY_API bool ghostty_tmux_layout_floating(const void*, uintptr_t, ghostty_tmux_floating_pane_s*);
 // ROOTSHELL-TMUX END FROZEN-ABI (id=ghostty-h-tmux-floating)
-GHOSTTY_API ghostty_surface_t ghostty_surface_new_tmux_pane(
+GHOSTTY_API ghostty_surface_t GHOSTTY_NULLABLE ghostty_surface_new_tmux_pane(
     ghostty_app_t,
     ghostty_surface_t,
     uintptr_t window_id,
     uintptr_t pane_id,
-    void* viewer_terminal,
-    void* viewer_pane,
+    void* GHOSTTY_NULLABLE viewer_terminal,
+    void* GHOSTTY_NULLABLE viewer_pane,
     const ghostty_surface_config_s*);
 // ROOTSHELL-TMUX END FROZEN-ABI (id=ghostty-h-reconcile)
 
-typedef void (*ghostty_runtime_wakeup_cb)(void*);
+typedef void (*ghostty_runtime_wakeup_cb)(void* GHOSTTY_NULLABLE);
 typedef ghostty_clipboard_read_result_e (*ghostty_runtime_read_clipboard_cb)(
-    void*,
+    void* GHOSTTY_NULLABLE,
     ghostty_clipboard_e,
     void*,
-    const char* const*,
+    const char* const GHOSTTY_NONNULL* GHOSTTY_NONNULL,
     size_t,
     bool);
 typedef void (*ghostty_runtime_confirm_read_clipboard_cb)(
-    void*,
+    void* GHOSTTY_NULLABLE,
     const ghostty_clipboard_confirm_s*,
     void*,
     ghostty_clipboard_request_e);
-typedef void (*ghostty_runtime_write_clipboard_cb)(void*,
+typedef void (*ghostty_runtime_write_clipboard_cb)(void* GHOSTTY_NULLABLE,
                                                    ghostty_clipboard_e,
                                                    const ghostty_clipboard_content_s*,
                                                    size_t,
                                                    bool);
-typedef void (*ghostty_runtime_close_surface_cb)(void*, bool);
+typedef void (*ghostty_runtime_close_surface_cb)(void* GHOSTTY_NULLABLE, bool);
 typedef bool (*ghostty_runtime_action_cb)(ghostty_app_t,
                                           ghostty_target_s,
                                           ghostty_action_s);
 
 typedef struct {
-  void* userdata;
+  void* GHOSTTY_NULLABLE userdata;
   bool supports_selection_clipboard;
   ghostty_runtime_wakeup_cb wakeup_cb;
   ghostty_runtime_action_cb action_cb;
   ghostty_runtime_read_clipboard_cb read_clipboard_cb;
   ghostty_runtime_confirm_read_clipboard_cb confirm_read_clipboard_cb;
   ghostty_runtime_write_clipboard_cb write_clipboard_cb;
-  ghostty_runtime_close_surface_cb close_surface_cb;
+  ghostty_runtime_close_surface_cb GHOSTTY_NULLABLE close_surface_cb;
 } ghostty_runtime_config_s;
 
 // apprt.ipc.Target.Key
@@ -1311,7 +1337,7 @@ typedef enum {
 } ghostty_ipc_target_tag_e;
 
 typedef union {
-  char *klass;
+  char *GHOSTTY_NULLABLE klass;
 } ghostty_ipc_target_u;
 
 typedef struct {
@@ -1322,7 +1348,7 @@ typedef struct {
 // apprt.ipc.Action.NewWindow
 typedef struct {
   // This should be a null terminated list of strings.
-  const char **arguments;
+  const char *GHOSTTY_NULLABLE *GHOSTTY_NULLABLE arguments;
 } ghostty_ipc_action_new_window_s;
 
 typedef union {
@@ -1339,15 +1365,15 @@ typedef enum {
 //-------------------------------------------------------------------
 // Published API
 
-GHOSTTY_API int ghostty_init(uintptr_t, char**);
+GHOSTTY_API int ghostty_init(uintptr_t, char* GHOSTTY_NULLABLE* GHOSTTY_NONNULL);
 GHOSTTY_API void ghostty_cli_try_action(void);
 GHOSTTY_API ghostty_info_s ghostty_info(void);
 GHOSTTY_API const char* ghostty_translate(const char*);
 GHOSTTY_API void ghostty_string_free(ghostty_string_s);
 
-GHOSTTY_API ghostty_config_t ghostty_config_new();
-GHOSTTY_API void ghostty_config_free(ghostty_config_t);
-GHOSTTY_API ghostty_config_t ghostty_config_clone(ghostty_config_t);
+GHOSTTY_API ghostty_config_t GHOSTTY_NULLABLE ghostty_config_new();
+GHOSTTY_API void ghostty_config_free(ghostty_config_t GHOSTTY_NULLABLE);
+GHOSTTY_API ghostty_config_t GHOSTTY_NULLABLE ghostty_config_clone(ghostty_config_t);
 GHOSTTY_API void ghostty_config_load_cli_args(ghostty_config_t);
 GHOSTTY_API void ghostty_config_load_file(ghostty_config_t, const char*);
 GHOSTTY_API void ghostty_config_load_default_files(ghostty_config_t);
@@ -1362,11 +1388,11 @@ GHOSTTY_API uint32_t ghostty_config_diagnostics_count(ghostty_config_t);
 GHOSTTY_API ghostty_diagnostic_s ghostty_config_get_diagnostic(ghostty_config_t, uint32_t);
 GHOSTTY_API ghostty_string_s ghostty_config_open_path(void);
 
-GHOSTTY_API ghostty_app_t ghostty_app_new(const ghostty_runtime_config_s*,
+GHOSTTY_API ghostty_app_t GHOSTTY_NULLABLE ghostty_app_new(const ghostty_runtime_config_s*,
                                              ghostty_config_t);
 GHOSTTY_API void ghostty_app_free(ghostty_app_t);
 GHOSTTY_API void ghostty_app_tick(ghostty_app_t);
-GHOSTTY_API void* ghostty_app_userdata(ghostty_app_t);
+GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_app_userdata(ghostty_app_t);
 GHOSTTY_API void ghostty_app_set_focus(ghostty_app_t, bool);
 GHOSTTY_API bool ghostty_app_key(ghostty_app_t, ghostty_input_key_s);
 GHOSTTY_API void ghostty_app_keyboard_changed(ghostty_app_t);
@@ -1385,10 +1411,10 @@ GHOSTTY_API void ghostty_presentation_set_allowed(bool);
 
 GHOSTTY_API ghostty_surface_config_s ghostty_surface_config_new();
 
-GHOSTTY_API ghostty_surface_t ghostty_surface_new(ghostty_app_t,
+GHOSTTY_API ghostty_surface_t GHOSTTY_NULLABLE ghostty_surface_new(ghostty_app_t,
                                                      const ghostty_surface_config_s*);
 GHOSTTY_API void ghostty_surface_free(ghostty_surface_t);
-GHOSTTY_API void* ghostty_surface_userdata(ghostty_surface_t);
+GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_surface_userdata(ghostty_surface_t);
 GHOSTTY_API ghostty_app_t ghostty_surface_app(ghostty_surface_t);
 GHOSTTY_API ghostty_surface_config_s ghostty_surface_inherited_config(ghostty_surface_t, ghostty_surface_context_e);
 GHOSTTY_API void ghostty_surface_update_config(ghostty_surface_t, ghostty_config_t);
@@ -1440,7 +1466,7 @@ GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_su
 GHOSTTY_API bool ghostty_surface_key(ghostty_surface_t, ghostty_input_key_s);
 GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
                                                    ghostty_input_key_s,
-                                                   ghostty_binding_flags_e*);
+                                                   ghostty_binding_flags_e* GHOSTTY_NULLABLE);
 GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
 GHOSTTY_API void ghostty_surface_send_input(ghostty_surface_t, const char*, uintptr_t);
 // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=ghostty-h-tmux-debug-snapshot)
@@ -1563,7 +1589,7 @@ GHOSTTY_API void ghostty_surface_tmux_force_exit(ghostty_surface_t); // ROOTSHEL
 // Applies within one frame. If the new set cannot be built (allocation
 // failure, no valid needles), the surface falls back to masking ALL text
 // until a valid set arrives — only an explicit count==0 disables.
-GHOSTTY_API void ghostty_surface_set_redact(ghostty_surface_t, const char* const*, uintptr_t, uint32_t, uint32_t);
+GHOSTTY_API void ghostty_surface_set_redact(ghostty_surface_t, const char* const GHOSTTY_NONNULL* GHOSTTY_NULLABLE, uintptr_t, uint32_t, uint32_t);
 // ROOTSHELL-REDACT END FROZEN-ABI (id=ghostty-h-set-redact)
 
 // ROOTSHELL-PREDICT BEGIN FROZEN-ABI (id=ghostty-h-prediction)
@@ -1620,10 +1646,11 @@ typedef struct {
   uint64_t target_bytes[GHOSTTY_PREDICTION_RECEIPT_RING_CAP];
   uint64_t noted_ns[GHOSTTY_PREDICTION_RECEIPT_RING_CAP];
 } ghostty_prediction_receipt_ring_s;
-GHOSTTY_API void ghostty_surface_set_response_receipt_target(ghostty_surface_t, ghostty_prediction_receipt_ring_s*);
+GHOSTTY_API void ghostty_surface_set_response_receipt_target(ghostty_surface_t, ghostty_prediction_receipt_ring_s* GHOSTTY_NULLABLE);
 // ROOTSHELL-PREDICT END FROZEN-ABI (id=ghostty-h-prediction)
 
-GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
+GHOSTTY_API void ghostty_surface_paste_text(ghostty_surface_t, const char*, uintptr_t);
+GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char* GHOSTTY_NULLABLE, uintptr_t);
 GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
                                                  ghostty_input_mouse_state_e,
@@ -1668,7 +1695,7 @@ GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
 GHOSTTY_API uintptr_t ghostty_surface_total_rows(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_display_scrollbar(ghostty_surface_t,
                                                    ghostty_action_scrollbar_s*);
-GHOSTTY_API const char* ghostty_surface_dump_primary_screen(ghostty_surface_t, uintptr_t*);
+GHOSTTY_API const char* GHOSTTY_NULLABLE ghostty_surface_dump_primary_screen(ghostty_surface_t, uintptr_t*);
 GHOSTTY_API void ghostty_surface_free_dump(const char*, uintptr_t);
 GHOSTTY_API bool ghostty_surface_is_alternate_active(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_try_is_alternate_active(ghostty_surface_t, bool*);
@@ -1681,7 +1708,7 @@ GHOSTTY_API bool ghostty_surface_try_is_alternate_active(ghostty_surface_t, bool
 // greater than that of every earlier capture of the same surface. No
 // snapshot is given while the parser is inside a sequence.
 typedef struct {
-  const char* ptr;
+  const char* GHOSTTY_NULL_UNSPECIFIED ptr;
   uintptr_t len;
   uintptr_t primary_offset;
   uintptr_t primary_len;
@@ -1704,7 +1731,7 @@ GHOSTTY_API uint64_t ghostty_surface_parsed_bytes(ghostty_surface_t);
 // the snapshot took. The surface must be `cols` by `rows` before the bytes are
 // written. False if the source is not one complete snapshot. Needs no surface.
 typedef struct {
-  const char* ptr;
+  const char* GHOSTTY_NULL_UNSPECIFIED ptr;
   uintptr_t len;
   uintptr_t consumed;
   uint16_t cols;
@@ -1715,23 +1742,23 @@ GHOSTTY_API bool ghostty_snapshot_replay(const uint8_t*, uintptr_t,
 
 #ifdef __APPLE__
 GHOSTTY_API void ghostty_surface_set_display_id(ghostty_surface_t, uint32_t);
-GHOSTTY_API void* ghostty_surface_quicklook_font(ghostty_surface_t);
+GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_surface_quicklook_font(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_quicklook_word(ghostty_surface_t, ghostty_text_s*);
 
 // Texture callback for visionOS curved display support.
 // Called after each frame is rendered with the IOSurface pointer, width, and height.
 // This allows external code to capture rendered frames for display on curved surfaces.
-typedef void (*ghostty_texture_callback)(void* userdata,
-                                         void* iosurface,
+typedef void (*ghostty_texture_callback)(void* GHOSTTY_NULLABLE userdata,
+                                         void* GHOSTTY_NULLABLE iosurface,
                                          unsigned long width,
                                          unsigned long height);
 GHOSTTY_API void ghostty_surface_set_texture_callback(ghostty_surface_t,
-                                                         ghostty_texture_callback,
-                                                         void* userdata);
+                                                         ghostty_texture_callback GHOSTTY_NULLABLE,
+                                                         void* GHOSTTY_NULLABLE userdata);
 GHOSTTY_API int ghostty_surface_get_slave_fd(ghostty_surface_t);
 #endif
 
-GHOSTTY_API ghostty_inspector_t ghostty_surface_inspector(ghostty_surface_t);
+GHOSTTY_API ghostty_inspector_t GHOSTTY_NULLABLE ghostty_surface_inspector(ghostty_surface_t);
 GHOSTTY_API void ghostty_inspector_free(ghostty_surface_t);
 GHOSTTY_API void ghostty_inspector_set_focus(ghostty_inspector_t, bool);
 GHOSTTY_API void ghostty_inspector_set_content_scale(ghostty_inspector_t, double, double);
@@ -1763,6 +1790,10 @@ GHOSTTY_API void ghostty_set_window_background_blur(ghostty_app_t, void*);
 
 // Benchmark API, if available.
 GHOSTTY_API bool ghostty_benchmark_cli(const char*, const char*);
+
+#if defined(__clang__)
+  #pragma clang assume_nonnull end
+#endif
 
 #ifdef __cplusplus
 }

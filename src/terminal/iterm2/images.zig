@@ -126,7 +126,7 @@ pub const Loading = struct {
     meta: Meta,
     /// Accumulated base64-encoded bytes. We keep them encoded until FileEnd
     /// arrives, then decode all at once.
-    data: std.ArrayListUnmanaged(u8) = .empty,
+    data: std.ArrayList(u8) = .empty,
 
     pub fn create(alloc: Allocator, meta: Meta) !*Loading {
         const self = try alloc.create(Loading);

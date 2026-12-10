@@ -543,12 +543,16 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
     // unlocked-io flag keeps its sends on the bounded no-unlock paths —
     // unlocking/relocking the renderer mutex while holding tmux_mutex would
     // violate the lock order (id=streamhandler-unlocked-io).
+    // ROOTSHELL-TMUX (id=streamhandler-suppress-gateway-reports): read under
+    // tmux_mutex, after the handler may have torn the viewer down.
+    var report_color_scheme = true;
     if (comptime StreamHandler.tmux_enabled) {
         self.tmux_mutex.lockUncancelable(global.io());
         defer self.tmux_mutex.unlock(global.io());
         self.terminal_stream.handler.tmux_unlocked_io = true;
         defer self.terminal_stream.handler.tmux_unlocked_io = false;
         self.terminal_stream.handler.changeConfig(&self.config);
+        report_color_scheme = !self.terminal_stream.handler.suppressPtyReportForTmuxGateway("color scheme");
     } else {
         self.terminal_stream.handler.changeConfig(&self.config);
     }
@@ -604,6 +608,14 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
     // Set the image limits
     self.terminal.setKittyGraphicsSizeLimit(self.alloc, config.image_storage_limit);
     self.terminal.setKittyGraphicsLoadingLimits(.allWithTempDir(global.tmpDirPath()));
+
+    // The config could have changed any of our colors so update mode 2031.
+    // This is written directly rather than queued as a color_scheme_report
+    // message because we're on the io thread, the only reader of our
+    // mailbox: if the mailbox were full, queueing would wait forever.
+    if (report_color_scheme) self.colorSchemeReportLocked(td, false) catch |err| {
+        log.warn("error sending color scheme report err={}", .{err});
+    };
 }
 
 /// Resize the terminal.
@@ -615,13 +627,21 @@ pub fn resize(
     self.size = size;
     const grid_size = size.grid();
 
-    // Update the size of our pty.
-    try self.backend.resize(grid_size, size.terminal());
+    // ROOTSHELL-TMUX (id=apprt-relay-writer): a tmux pane relays its
+    // resize-pane through the gateway with a mailbox send that may wait, on
+    // the promise that no mutex is held. The redraw it causes is parsed into
+    // the viewer-owned terminal, so the lock below would not order it anyway.
+    if (self.backend == .tmux) try self.backend.resize(grid_size, size.terminal());
 
     // Enter the critical area that we want to keep small
     {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
+
+        // Resizing the pty can immediately wake the shell with SIGWINCH.
+        // Hold the same lock used by processOutput before notifying it, so
+        // its redraw cannot be parsed against the old terminal dimensions.
+        if (self.backend != .tmux) try self.backend.resize(grid_size, size.terminal());
 
         // Update the size of our terminal state
         try self.terminal.resize(
@@ -725,11 +745,11 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         // Clear our selection
         self.terminal.screens.active.clearSelection();
 
-        // Clear our scrollback
-        if (history) self.terminal.eraseDisplay(.scrollback, false);
-
         // If we're not at a prompt, we just delete above the cursor.
         if (!self.terminal.cursorIsAtPrompt()) {
+            // Clear our scrollback
+            if (history) self.terminal.eraseDisplay(.scrollback, false);
+
             if (self.terminal.screens.active.cursor.y > 0) {
                 self.terminal.screens.active.eraseActive(
                     self.terminal.screens.active.cursor.y - 1,
@@ -754,12 +774,13 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
 
         // At a prompt, we want to first fully clear the screen, and then after
         // send a FF (0x0C) to the shell so that it can repaint the screen.
-        // Mark the current row as a not a prompt so we can properly
-        // clear the full screen in the next eraseDisplay call.
-        // TODO: fix this
-        // self.terminal.markSemanticPrompt(.command);
-        // assert(!self.terminal.cursorIsAtPrompt());
+        //
+        // Here a complete erase scrolls the screen into the scrollback
+        // rather than erasing it (see Terminal.eraseDisplay), so the
+        // scrollback must be erased after the screen. Erasing it first
+        // would leave the screen behind in the scrollback.
         self.terminal.eraseDisplay(.complete, false);
+        if (history) self.terminal.eraseDisplay(.scrollback, false);
     }
 
     // If we reached here it means we're at a prompt, so we send a form-feed.

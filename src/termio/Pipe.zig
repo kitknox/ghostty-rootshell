@@ -417,7 +417,7 @@ pub const ReadThread = struct {
 
         // Set thread name and QoS on Darwin so incoming echoes aren't delayed
         // behind efficiency-core wakeup stalls.
-        if (builtin.os.tag.isDarwin()) {
+        if (builtin.target.os.tag.isDarwin()) {
             internal_os.macos.pthread_setname_np(&"io-reader".*);
             internal_os.macos.setQosClass(.user_initiated) catch |err| {
                 log.warn("io-reader failed to set QoS class err={}", .{err});

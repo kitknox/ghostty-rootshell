@@ -239,7 +239,7 @@ fn extendMatchAcrossRows(
     // Build the extended string: initial match text + continuation rows.
     var ext_builder: std.Io.Writer.Allocating = .init(alloc);
     defer ext_builder.deinit();
-    var ext_map: std.ArrayListUnmanaged(point.Coordinate) = .empty;
+    var ext_map: std.ArrayList(point.Coordinate) = .empty;
     defer ext_map.deinit(alloc);
 
     // Prepend the initial match text (coordinates already tracked in the

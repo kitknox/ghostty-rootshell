@@ -52,10 +52,11 @@ const Key = enum {
 const Map = std.StaticStringMapWithEql(Key, std.ascii.eqlIgnoreCase);
 const map: Map = .initComptime(
     map: {
-        const fields = @typeInfo(Key).@"enum".fields;
+        const fields = @typeInfo(Key).@"enum".field_names;
+        const values = @typeInfo(Key).@"enum".field_values;
         var tmp: [fields.len]struct { [:0]const u8, Key } = undefined;
-        for (fields, 0..) |field, i| {
-            tmp[i] = .{ field.name, @enumFromInt(field.value) };
+        for (fields, values, 0..) |field, value, i| {
+            tmp[i] = .{ field, @fromBackingInt(value) };
         }
         break :map tmp;
     },
@@ -497,9 +498,10 @@ test "OSC: 1337: File payload larger than the fixed buffer via nextSlice" {
     defer p.deinit();
 
     const payload_len = 8 * 1024;
+    const payload: [payload_len]u8 = @splat('A');
     const input = try std.mem.concat(testing.allocator, u8, &.{
         "1337;File=inline=1:",
-        "A" ** payload_len,
+        &payload,
     });
     defer testing.allocator.free(input);
 
@@ -521,7 +523,8 @@ test "OSC: 1337: non-image key stays capped at the fixed buffer via nextSlice" {
     var p: Parser = .init(testing.allocator);
     defer p.deinit();
 
-    const input = "1337;SetBadgeFormat=" ++ "A" ** (8 * 1024);
+    const value: [8 * 1024]u8 = @splat('A');
+    const input = "1337;SetBadgeFormat=" ++ value;
     p.nextSlice(input);
 
     try testing.expect(p.end('\x1b') == null);

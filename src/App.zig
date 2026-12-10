@@ -19,7 +19,7 @@ const global = @import("global.zig");
 
 const log = std.log.scoped(.app);
 
-const SurfaceList = std.ArrayListUnmanaged(*apprt.Surface);
+const SurfaceList = std.ArrayList(*apprt.Surface);
 
 /// General purpose allocator
 alloc: Allocator,
@@ -60,7 +60,7 @@ mailbox: Mailbox.Queue,
 font_grid_set: font.SharedGridSet,
 
 /// The app-scoped render device, shared by the renderers of all surfaces.
-device: renderer.Device,
+device: ?*renderer.Device,
 
 // Used to rate limit desktop notifications. Some platforms (notably macOS) will
 // run out of resources if desktop notifications are sent too fast and the OS
@@ -78,9 +78,7 @@ config_conditional_state: configpkg.ConditionalState,
 /// if they are the first surface.
 first: bool = true,
 
-pub const CreateError = Allocator.Error ||
-    font.SharedGridSet.InitError ||
-    error{DeviceFailed};
+pub const CreateError = Allocator.Error || font.SharedGridSet.InitError;
 
 /// Create a new app instance. This returns a stable pointer to the app
 /// instance which is required for callbacks.
@@ -135,16 +133,9 @@ pub fn init(
         .surfaces = .empty,
         .mailbox = .{},
         .font_grid_set = font_grid_set,
-        .device = undefined,
+        .device = null,
         .config_conditional_state = .{},
     };
-
-    // Initialize our render device.
-    self.device.init(alloc) catch |err| {
-        log.err("failed to initialize render device err={}", .{err});
-        return error.DeviceFailed;
-    };
-    errdefer self.device.deinit();
 }
 
 pub fn deinit(self: *App) void {
@@ -159,9 +150,15 @@ pub fn deinit(self: *App) void {
     assert(self.font_grid_set.count() == 0);
     self.font_grid_set.deinit();
 
+    // Free what's left in the mailbox. All surfaces are gone, so nothing
+    // else can be pushed.
+    while (self.mailbox.pop(global.io())) |message| switch (message) {
+        .surface_message => |msg| msg.message.deinit(),
+    };
+
     // Clean up our render device. This must happen after all surfaces
     // are gone since their renderers borrow it.
-    self.device.deinit();
+    if (self.device) |dev| dev.deinit(self.alloc);
 }
 
 pub fn destroy(self: *App) void {
@@ -175,9 +172,9 @@ pub fn destroy(self: *App) void {
 /// Tick ticks the app loop. This will drain our mailbox and process those
 /// events. This should be called by the application runtime on every loop
 /// tick.
-pub fn tick(self: *App, rt_app: *apprt.App) !void {
+pub fn tick(self: *App) !void {
     // Drain our mailbox
-    try self.drainMailbox(rt_app);
+    try self.drainMailbox();
 }
 
 /// Enable or disable coalesced per-surface content-change actions.
@@ -299,7 +296,7 @@ pub fn needsConfirmQuit(self: *const App) bool {
 /// ROOTSHELL-PRESENT: iOS keeps ticking this while backgrounded so parsing
 /// never parks on a full mailbox. Nothing here may draw on the calling
 /// thread.
-fn drainMailbox(self: *App, rt_app: *apprt.App) !void {
+fn drainMailbox(self: *App) !void {
     while (self.mailbox.pop(global.io())) |message| {
         if (comptime std.log.logEnabled(.debug, .app)) {
             switch (message) {
@@ -308,35 +305,9 @@ fn drainMailbox(self: *App, rt_app: *apprt.App) !void {
             }
         }
         switch (message) {
-            .open_config => |v| try self.performAction(
-                rt_app,
-                .{
-                    .open_config = switch (v) {
-                        .os_open => .os_open,
-                        .new_window => .new_window,
-                    },
-                },
-            ),
-            .new_window => |msg| try self.newWindow(rt_app, msg),
-            .close => |surface| self.closeSurface(surface),
-            .surface_message => |msg| try self.surfaceMessage(msg.surface, msg.message),
-
-            // If we're quitting, then we set the quit flag and stop
-            // draining the mailbox immediately. This lets us defer
-            // mailbox processing to the next tick so that the apprt
-            // can try to quit as quickly as possible.
-            .quit => {
-                log.info("quit message received, short circuiting mailbox drain", .{});
-                try self.performAction(rt_app, .quit);
-                return;
-            },
+            .surface_message => |msg| try self.surfaceMessage(msg.surface_id, msg.message),
         }
     }
-}
-
-pub fn closeSurface(self: *App, surface: *Surface) void {
-    if (!self.hasSurface(surface)) return;
-    surface.close();
 }
 
 pub fn focusSurface(self: *App, surface: *Surface) void {
@@ -345,9 +316,9 @@ pub fn focusSurface(self: *App, surface: *Surface) void {
 }
 
 /// Create a new window
-pub fn newWindow(self: *App, rt_app: *apprt.App, msg: Message.NewWindow) !void {
+pub fn newWindow(self: *App, rt_app: *apprt.App, parent_: ?*Surface) !void {
     const target: apprt.Target = target: {
-        const parent = msg.parent orelse break :target .app;
+        const parent = parent_ orelse break :target .app;
         if (self.hasSurface(parent)) break :target .{ .surface = parent };
         break :target .app;
     };
@@ -479,7 +450,7 @@ pub fn performAction(
         .unbind => unreachable,
         .ignore => {},
         .quit => _ = try rt_app.performAction(.app, .quit, {}),
-        .new_window => _ = try self.newWindow(rt_app, .{ .parent = null }),
+        .new_window => _ = try self.newWindow(rt_app, null),
         .open_config => |v| _ = try rt_app.performAction(
             .app,
             .open_config,
@@ -489,6 +460,16 @@ pub fn performAction(
             },
         ),
         .reload_config => _ = try rt_app.performAction(.app, .reload_config, .{}),
+        .set_window_theme => |v| _ = try rt_app.performAction(
+            .app,
+            .set_window_theme,
+            switch (v) {
+                .config => .config,
+                .system => .system,
+                .light => .light,
+                .dark => .dark,
+            },
+        ),
         .close_all_windows => _ = try rt_app.performAction(.app, .close_all_windows, {}),
         .toggle_quick_terminal => _ = try rt_app.performAction(.app, .toggle_quick_terminal, {}),
         .toggle_visibility => _ = try rt_app.performAction(.app, .toggle_visibility, {}),
@@ -547,17 +528,14 @@ pub fn performAllAction(
     }
 }
 
-/// Handle a window message
-fn surfaceMessage(self: *App, surface: *Surface, msg: apprt.surface.Message) !void {
-    // We want to ensure our window is still active. Window messages
-    // are quite rare and we normally don't have many windows so we do
-    // a simple linear search here.
-    if (self.hasSurface(surface)) {
-        try surface.handleMessage(msg);
-    }
-
-    // Window was not found, it probably quit before we handled the message.
-    // Not a problem.
+/// Handle a surface message
+fn surfaceMessage(self: *App, surface_id: u64, msg: apprt.surface.Message) !void {
+    // The surface may have closed before we handled the message.
+    const surface = self.findSurfaceByID(surface_id) orelse {
+        msg.deinit();
+        return;
+    };
+    try surface.handleMessage(msg);
 }
 
 fn hasSurface(self: *const App, surface: *const Surface) bool {
@@ -580,36 +558,12 @@ pub fn findSurfaceByID(self: *const App, id: u64) ?*Surface {
 
 /// The message types that can be sent to the app thread.
 pub const Message = union(enum) {
-    // Open the configuration file
-    open_config: OpenConfig,
-
-    /// Create a new terminal window.
-    new_window: NewWindow,
-
-    /// Close a surface. This notifies the runtime that a surface
-    /// should close.
-    close: *Surface,
-
-    /// Quit
-    quit: void,
-
-    /// A message for a specific surface.
+    /// A message for a specific surface. The surface may be freed, and its
+    /// address reused, before the message is handled.
     surface_message: struct {
-        surface: *Surface,
+        surface_id: u64,
         message: apprt.surface.Message,
     },
-
-    const NewWindow = struct {
-        /// The parent surface
-        parent: ?*Surface = null,
-    };
-
-    pub const OpenConfig = enum {
-        /// Open the config in the OS default editor.
-        os_open,
-        /// Open the config in a new window using $EDITOR or $VISUAL
-        new_window,
-    };
 };
 
 /// Mailbox is the way that other threads send the app thread messages.

@@ -37,7 +37,7 @@ pub const custom_shader_y_is_down = true;
 /// Triple buffering. ROOTSHELL: five on the iOS family, where scroll updates
 /// draw directly at the display rate and a blended (translucent) layer keeps
 /// each frame in the compositor longer; three left draws waiting on a surface.
-pub const swap_chain_count = switch (builtin.os.tag) {
+pub const swap_chain_count = switch (builtin.target.os.tag) {
     .ios, .maccatalyst, .visionos => 5,
     else => 3,
 };
@@ -83,7 +83,7 @@ pub fn init(
     device: *const Device,
     opts: rendererpkg.Options,
 ) !Metal {
-    comptime switch (builtin.os.tag) {
+    comptime switch (builtin.target.os.tag) {
         .macos, .ios, .maccatalyst, .visionos => {},
         else => @compileError("unsupported platform for Metal"),
     };
@@ -127,7 +127,7 @@ pub fn init(
     //
     // On iOS, views are always layer-backed, and `layer`
     // is readonly, so instead we add it as a sublayer.
-    switch (comptime builtin.os.tag) {
+    switch (comptime builtin.target.os.tag) {
         .macos => {
             info.view.setProperty("layer", layer.layer.value);
             info.view.setProperty("wantsLayer", true);
@@ -219,7 +219,7 @@ pub fn setHDRBoost(self: *Metal, enabled: bool) void {
 /// unconverted, byte-identical to UIKit chrome instead of relying on the
 /// compositor to undo a P3 conversion. macOS keeps upstream's P3 output.
 pub fn outputsSRGB(self: *const Metal) bool {
-    return builtin.os.tag != .macos and !self.hdr_boost and self.colorspace == .srgb;
+    return builtin.target.os.tag != .macos and !self.hdr_boost and self.colorspace == .srgb;
 }
 
 pub fn loopEnter(self: *Metal) void {
@@ -249,7 +249,7 @@ fn displayCallback(renderer: *Renderer) align(8) void {
     //
     // Pure iOS/visionOS still skip this path: window-style resize is rare
     // there, and IOSDisplayLink-driven rendering is sufficient.
-    if (comptime builtin.os.tag != .macos and builtin.os.tag != .maccatalyst) {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .maccatalyst) {
         return;
     }
 
@@ -471,7 +471,11 @@ pub fn initAtlasTexture(
 ) Texture.Error!Texture {
     const pixel_format: mtl.MTLPixelFormat = switch (atlas.format) {
         .grayscale => .r8unorm,
-        .bgra => .bgra8unorm_srgb,
+        // `src/font/face/coretext.zig` has a `renderGlyph()` that requests
+        // `.premultiplied_first` This is a premultiplied-alpha Display-P3
+        // format with an sRGB transfer function that cannot use the graphics
+        // API srgba decoding which expects straight-alpha
+        .bgra => .bgra8unorm,
         else => @panic("unsupported atlas format for Metal texture"),
     };
 

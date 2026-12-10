@@ -305,7 +305,6 @@ fn dumpOptions(t: *const Terminal, unwrap: bool) formatter.Options {
         .unwrap = unwrap,
         .trim = false,
         .palette = &t.colors.palette.current,
-        .vt_hyperlinks = true,
     };
 }
 
@@ -520,33 +519,33 @@ fn writeMode(w: *Writer, mode: modespkg.Mode, enabled: bool) Writer.Error!void {
 
 fn writeModes(t: *const Terminal, w: *Writer) Writer.Error!void {
     const initial: modespkg.ModePacked = .{};
-    const mode_fields = @typeInfo(modespkg.Mode).@"enum".fields;
+    const mode_info = @typeInfo(modespkg.Mode).@"enum";
 
     // XTSAVE values first: saving copies the current value, so each mode is
     // set to its saved value, saved, and then given its real value below.
     // Only DEC private modes can be saved.
-    inline for (mode_fields) |field| {
-        const mode: modespkg.Mode = @enumFromInt(field.value);
-        const saved = @field(t.modes.saved, field.name);
+    inline for (mode_info.field_names, mode_info.field_values) |field_name, field_value| {
+        const mode: modespkg.Mode = @fromBackingInt(field_value);
+        const saved = @field(t.modes.saved, field_name);
         if (comptime replayable(mode) and !modespkg.ModeTag.fromMode(mode).ansi) {
-            if (saved != @field(initial, field.name)) {
+            if (saved != @field(initial, field_name)) {
                 try writeMode(w, mode, saved);
                 try w.print("\x1b[?{d}s", .{modespkg.ModeTag.fromMode(mode).value});
             }
         }
     }
 
-    inline for (mode_fields) |field| {
-        const mode: modespkg.Mode = @enumFromInt(field.value);
+    inline for (mode_info.field_names, mode_info.field_values) |field_name, field_value| {
+        const mode: modespkg.Mode = @fromBackingInt(field_value);
         if (comptime replayable(mode)) {
             // What the target holds now: the saved value if the pass above
             // wrote one, the reset default otherwise.
-            const saved = @field(t.modes.saved, field.name);
+            const saved = @field(t.modes.saved, field_name);
             const wrote_saved = comptime !modespkg.ModeTag.fromMode(mode).ansi;
-            const before = if (wrote_saved and saved != @field(initial, field.name))
+            const before = if (wrote_saved and saved != @field(initial, field_name))
                 saved
             else
-                @field(t.modes.default, field.name);
+                @field(t.modes.default, field_name);
             const current = t.modes.get(mode);
             if (comptime isMouseMode(mode)) {
                 // Reset here; writeMouseGroup decides what gets set.
@@ -671,18 +670,19 @@ fn expectSameState(a: *Terminal, b: *Terminal) !void {
     try expectSameScreenText(a, b, .primary);
     if (a.screens.get(.alternate) != null) try expectSameScreenText(a, b, .alternate);
 
-    inline for (@typeInfo(modespkg.Mode).@"enum".fields) |field| {
-        const mode: modespkg.Mode = @enumFromInt(field.value);
+    const mode_info = @typeInfo(modespkg.Mode).@"enum";
+    inline for (mode_info.field_names, mode_info.field_values) |field_name, field_value| {
+        const mode: modespkg.Mode = @fromBackingInt(field_value);
         if (comptime replayable(mode)) {
             testing.expectEqual(a.modes.get(mode), b.modes.get(mode)) catch |err| {
-                std.debug.print("mode {s} differs\n", .{field.name});
+                std.debug.print("mode {s} differs\n", .{field_name});
                 return err;
             };
             testing.expectEqual(
-                @field(a.modes.saved, field.name),
-                @field(b.modes.saved, field.name),
+                @field(a.modes.saved, field_name),
+                @field(b.modes.saved, field_name),
             ) catch |err| {
-                std.debug.print("saved mode {s} differs\n", .{field.name});
+                std.debug.print("saved mode {s} differs\n", .{field_name});
                 return err;
             };
         }

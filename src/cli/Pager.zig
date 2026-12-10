@@ -15,7 +15,7 @@ const global = @import("../global.zig");
 /// True on platforms whose stdlib supports spawning child processes. On
 /// targets like visionOS / pure-iOS this is false and Pager is a passthrough
 /// to stdout.
-const can_spawn = switch (builtin.os.tag) {
+const can_spawn = switch (builtin.target.os.tag) {
     // Mac Catalyst is deliberately absent: it can spawn (see
     // Command.startPosixSpawnPty) and reached `else` as `.ios` + `.macabi`
     // before Zig 0.16 gave it its own OS tag.

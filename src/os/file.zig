@@ -68,7 +68,7 @@ pub fn restoreMaxFiles(lim: rlimit) void {
 /// environ: the embedding app may setenv("TMPDIR") later, freeing the
 /// string an unowned slice would point at. ROOTSHELL (id=global-live-environ)
 pub fn allocTmpDir(allocator: std.mem.Allocator, environ: std.process.Environ) std.mem.Allocator.Error![]const u8 {
-    if (builtin.os.tag == .windows) {
+    if (builtin.target.os.tag == .windows) {
         // GetTempPathW guarantees the result fits in MAX_PATH+1.
         var buf: [windows.MAX_PATH + 1:0]u16 = undefined;
         const len = windows.exp.kernel32.GetTempPathW(buf.len, &buf);
@@ -125,8 +125,7 @@ pub fn randomTmpPath(
 ) std.mem.Allocator.Error![]u8 {
     var name_buf: [random_basename_len]u8 = undefined;
     const basename = randomBasename(&name_buf) catch unreachable;
-    return std.fmt.allocPrint(
-        allocator,
+    return allocator.print(
         "{s}{c}{s}{s}",
         .{ global.tmpDirPath(), std.fs.path.sep, prefix, basename },
     );

@@ -453,7 +453,7 @@ pub const Viewer = struct {
     /// thread is a use-after-free. We retire the pane here and free it in
     /// `reapRetiredPanes` once the child detaches (its `threadExit` clears
     /// `renderer_mutex`).
-    retired_panes: std.ArrayListUnmanaged(*Pane) = .empty,
+    retired_panes: std.ArrayList(*Pane) = .empty,
 
     /// Resolved display title per window id, fed by the `@*` title format
     /// subscription (see `title_subscription_name`): the active pane's title
@@ -529,7 +529,7 @@ pub const Viewer = struct {
     /// batches (such as paired color reports) retain explicit provenance.
     /// Ordinary tracked work already in the queue runs before the next capture.
     /// ROOTSHELL-TMUX (id=viewer-active-first-recovery)
-    recovery_jobs: std.ArrayListUnmanaged(RecoveryJob) = .empty,
+    recovery_jobs: std.ArrayList(RecoveryJob) = .empty,
     recovery_queued: ?RecoveryQueued = null,
     recovery_priority_window: ?usize = null,
     recovery_started: ?std.Io.Timestamp = null,
@@ -811,10 +811,10 @@ pub const Viewer = struct {
                 try writer.writeAll(@tagName(@as(TagType, self)));
                 try writer.writeAll(" = ");
 
-                inline for (info.fields) |u_field| {
-                    if (self == @field(TagType, u_field.name)) {
-                        const value = @field(self, u_field.name);
-                        switch (u_field.type) {
+                inline for (info.field_names, info.field_types) |u_name, u_type| {
+                    if (self == @field(TagType, u_name)) {
+                        const value = @field(self, u_name);
+                        switch (u_type) {
                             []const u8 => try writer.print("\"{s}\"", .{std.mem.trim(u8, value, " \t\r\n")}),
                             else => try writer.print("{any}", .{value}),
                         }
@@ -3356,7 +3356,7 @@ pub const Viewer = struct {
     const CaptureTransaction = struct {
         id: usize,
         count: u3 = 0,
-        replies: [5]?[]u8 = .{null} ** 5,
+        replies: [5]?[]u8 = @splat(null),
 
         fn deinit(self: *CaptureTransaction, alloc: Allocator) void {
             for (self.replies) |reply| if (reply) |bytes| alloc.free(bytes);

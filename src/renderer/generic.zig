@@ -34,16 +34,27 @@ const getConstraint = @import("../font/nerd_font_attributes.zig").getConstraint;
 
 const FileType = @import("../file_type.zig").FileType;
 
-const macos = switch (builtin.os.tag) {
+const macos = switch (builtin.target.os.tag) {
     .macos => @import("macos"),
     else => void,
 };
 
 const IOSDisplayLink = @import("metal/IOSDisplayLink.zig").IOSDisplayLink;
 
-const DisplayLink = switch (builtin.os.tag) {
-    .macos => *macos.video.DisplayLink,
-    .ios, .maccatalyst, .visionos => *IOSDisplayLink,
+/// ROOTSHELL: the iOS-family targets pace drawing with a CADisplayLink.
+const ios_family = switch (builtin.target.os.tag) {
+    .ios, .maccatalyst, .visionos => true,
+    else => false,
+};
+
+/// The display link used to pace drawing to the display's refresh
+/// rate. macOS has upstream's CVDisplayLink and the iOS-family targets
+/// the fork's CADisplayLink, which differ in how they start and stop.
+/// Everywhere else this is void and the display link code paths compile
+/// away.
+const DisplayLink = switch (builtin.target.os.tag) {
+    .macos => @import("DisplayLink.zig"),
+    .ios, .maccatalyst, .visionos => IOSDisplayLink,
     else => void,
 };
 
@@ -240,6 +251,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells for the draw call.
         cells_rebuilt: bool = false,
 
+        /// Set to true after the Kitty image placements are rebuilt. Like
+        /// `cells_rebuilt`, this means the next frame must be drawn. This
+        /// matters when the images change but no cell does, for example
+        /// when a program places an image.
+        images_rebuilt: bool = false,
+
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
 
@@ -282,10 +299,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Graphics API state.
         api: GraphicsAPI,
 
-        /// The CVDisplayLink used to drive the rendering loop in
-        /// sync with the display. This is void on platforms that
-        /// don't support a display link.
-        display_link: ?DisplayLink = null,
+        /// The display link that paces drawing to the display's refresh
+        /// rate. It is created lazily on the render thread the first
+        /// time `syncDisplayLink` runs, and stays null if vsync is
+        /// disabled or creation failed. This is void on platforms
+        /// without a display link.
+        ///
+        /// The link is only ever started and stopped on the main thread.
+        /// See `renderer/DisplayLink.zig` for why that matters.
+        display_link: if (DisplayLink != void) ?*DisplayLink else void =
+            if (DisplayLink != void) null else {},
 
         /// Timestamp of the most recent damage-driven render-thread draw.
         /// iOS/visionOS display-link idle-pause bookkeeping (see
@@ -678,7 +701,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             font_thicken: bool,
             font_thicken_strength: u8,
-            font_features: std.ArrayListUnmanaged([:0]const u8),
+            font_features: std.ArrayList([:0]const u8),
             font_styles: font.CodepointResolver.StyleStatus,
             font_shaping_break: configpkg.FontShapingBreak,
             cursor_color: ?configpkg.Config.TerminalColor,
@@ -835,14 +858,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // CADisplayLink takes no such callback and iOS never calls that
             // entry point, so the iOS/visionOS link is still created eagerly
             // here. ROOTSHELL: iOS display link.
-            const display_link: ?DisplayLink = switch (builtin.os.tag) {
+            const display_link: @FieldType(Self, "display_link") = switch (builtin.target.os.tag) {
                 .ios, .maccatalyst, .visionos => if (options.config.vsync)
                     try IOSDisplayLink.init()
                 else
                     null,
-                else => null,
+                .macos => null,
+                else => {},
             };
-            errdefer if (display_link) |v| v.release();
+            errdefer if (comptime ios_family) {
+                if (display_link) |v| v.release();
+            };
 
             var result: Self = .{
                 .alloc = alloc,
@@ -967,8 +993,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Catalyst uses the same CADisplayLink (Zig 0.16 split `.maccatalyst`
         /// out of `.ios`), so it needs the same guard.
         pub fn preThreadDeinit(self: *Self) void {
-            if (comptime !(builtin.os.tag == .ios or builtin.os.tag == .maccatalyst or builtin.os.tag == .visionos)) return;
-            if (comptime DisplayLink == void) return;
+            if (comptime !ios_family) return;
             const display_link = self.display_link orelse return;
             display_link.invalidateSync();
         }
@@ -986,10 +1011,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.latest_frame.deinit(global.io());
 
+            // Stop and release the display link. Surfaces are destroyed
+            // on the main thread, where `close` stops the link before
+            // returning. After this the display link callback is never
+            // invoked again, so `renderer.Thread` can free the `draw_now`
+            // handle the callback points at.
+            //
+            // ROOTSHELL: the iOS-family link was already invalidated in
+            // preThreadDeinit; its release invalidates again and frees it.
             if (DisplayLink != void) {
                 if (self.display_link) |display_link| {
-                    display_link.stop() catch {};
-                    display_link.release();
+                    if (comptime ios_family) {
+                        display_link.stop() catch {};
+                        display_link.release();
+                    } else {
+                        display_link.close();
+                    }
+                    self.display_link = null;
                 }
             }
 
@@ -1135,11 +1173,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If we don't support a display link we have no work to do.
             if (comptime DisplayLink == void) return;
 
-            // Stop our display link. If this fails its okay it just means
-            // that we either never started it or the view its attached to
-            // is gone which is fine.
+            // Ask the display link to stop. The stop itself happens on
+            // the main thread shortly after. `deinit` later stops the
+            // link for certain before anything the display link callback
+            // references is freed.
             const display_link = self.display_link orelse return;
-            display_link.stop() catch {};
+            if (comptime ios_family) {
+                display_link.stop() catch {};
+            } else {
+                display_link.setRunning(false);
+            }
         }
 
         /// This is called by the GTK apprt after the surface is
@@ -1240,8 +1283,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return self.latest_frame.take(global.io());
         }
 
+        /// The display link output callback. CoreVideo invokes this on
+        /// its own thread once per display refresh while the link is
+        /// running. All it does is wake the render thread, which then
+        /// draws a frame.
         fn displayLinkCallback(
-            _: DisplayLink,
+            _: if (ios_family) *IOSDisplayLink else *macos.video.DisplayLink,
             ud: ?*xev.Async,
         ) void {
             const draw_now = ud orelse return;
@@ -1255,15 +1302,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.terminal_state.dirty = .full;
         }
 
-        /// Called when we get an updated display ID for our display link.
-        /// This is only relevant on macOS where CVDisplayLink can be tied to
-        /// a specific display. On iOS, CADisplayLink auto-tracks the display.
+        /// Called when the window moves to a different display, with
+        /// the CGDirectDisplayID of the new one. The display link is
+        /// bound to that display so that it follows its refresh rate.
+        /// This is only relevant on macOS: on iOS, CADisplayLink
+        /// auto-tracks the display.
+        ///
+        /// Must be called on the render thread.
         pub fn setMacOSDisplayID(
             self: *Self,
             id: u32,
             draw_now: *xev.Async,
         ) !void {
-            if (comptime builtin.os.tag != .macos) return;
+            if (comptime builtin.target.os.tag != .macos) return;
             if (comptime DisplayLink == void) return;
             self.syncDisplayLink(id, draw_now);
         }
@@ -1321,9 +1372,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // cheap liveness watchdog on CADisplayLink platforms. The
             // watchdog callback performs no draw unless the link is stale.
             const shader_wake: ?AnimationWake = shader: {
-                const needs_vsync_watchdog = comptime builtin.os.tag == .ios or
-                    builtin.os.tag == .maccatalyst or
-                    builtin.os.tag == .visionos;
+                const needs_vsync_watchdog = comptime builtin.target.os.tag == .ios or
+                    builtin.target.os.tag == .maccatalyst or
+                    builtin.target.os.tag == .visionos;
                 break :shader switch (customShaderWakeMode(
                     self.shaderAnimationActive(),
                     self.vsyncTicking(),
@@ -1385,9 +1436,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return null;
         }
 
-        /// True if our renderer is using vsync. If true, the renderer or apprt
-        /// is responsible for triggering draw_now calls to the render thread.
-        /// That is the only way to trigger a drawFrame.
+        /// Returns true if the display link is running, meaning frames
+        /// are paced by display refresh. In that case the render thread
+        /// must only draw when the display link wakes it through
+        /// `draw_now`, and not on its own.
+        ///
+        /// This reflects the link's actual state. Right after
+        /// `syncDisplayLink` asks the link to start, this is still false
+        /// until the main thread starts it, and the render thread draws
+        /// immediately in the meantime.
         pub fn hasVsync(self: *const Self) bool {
             if (comptime DisplayLink == void) return false;
             const display_link = self.display_link orelse return false;
@@ -1414,7 +1471,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn vsyncTicking(self: *const Self) bool {
             if (comptime DisplayLink == void) return false;
             const display_link = self.display_link orelse return false;
-            return switch (builtin.os.tag) {
+            return switch (builtin.target.os.tag) {
                 .ios, .maccatalyst, .visionos => display_link.isTicking(vsync_stale_ms),
                 else => display_link.isRunning(),
             };
@@ -1425,7 +1482,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// rate-limits the actual re-kick internally.
         pub fn requestVsyncKick(self: *Self) void {
             if (comptime DisplayLink == void) return;
-            if (comptime builtin.os.tag != .ios and builtin.os.tag != .maccatalyst and builtin.os.tag != .visionos) return;
+            if (comptime builtin.target.os.tag != .ios and builtin.target.os.tag != .maccatalyst and builtin.target.os.tag != .visionos) return;
             const display_link = self.display_link orelse return;
             display_link.requestKick();
         }
@@ -1436,7 +1493,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// pre-normalized from the apprt.
         pub fn setFrameRateRange(self: *Self, range: renderer.Message.FrameRateRange) void {
             if (comptime DisplayLink == void) return;
-            if (comptime builtin.os.tag != .ios and builtin.os.tag != .maccatalyst and builtin.os.tag != .visionos) return;
+            if (comptime builtin.target.os.tag != .ios and builtin.target.os.tag != .maccatalyst and builtin.target.os.tag != .visionos) return;
             const display_link = self.display_link orelse return;
             display_link.setFrameRateRange(range.min, range.max, range.preferred);
         }
@@ -1459,7 +1516,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// parked: a running link drops UIKit's deceleration to 60 Hz and below,
         /// which reads as a stuttering coast.
         pub fn scrollActive(self: *const Self) bool {
-            if (comptime builtin.os.tag != .ios and builtin.os.tag != .maccatalyst and builtin.os.tag != .visionos) return false;
+            if (comptime builtin.target.os.tag != .ios and builtin.target.os.tag != .maccatalyst and builtin.target.os.tag != .visionos) return false;
             const last = self.scroll_input_ns.load(.monotonic);
             if (last == 0) return false;
             const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -1562,7 +1619,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         pub fn displayLinkLastTickAgeMs(self: *const Self) i64 {
             if (comptime DisplayLink == void) return -1;
             const display_link = self.display_link orelse return -1;
-            return switch (builtin.os.tag) {
+            return switch (builtin.target.os.tag) {
                 .ios, .maccatalyst, .visionos => display_link.lastTickAgeMs(),
                 else => -1,
             };
@@ -1585,9 +1642,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // — because iOS focus delivery is gated/droppable and a focus change
             // must never strand a still-visible surface with a stopped link (the
             // permanent render-freeze). So this is macOS-only.
-            if (comptime builtin.os.tag != .ios and
-                builtin.os.tag != .maccatalyst and
-                builtin.os.tag != .visionos)
+            if (comptime builtin.target.os.tag != .ios and
+                builtin.target.os.tag != .maccatalyst and
+                builtin.target.os.tag != .visionos)
             {
                 self.syncDisplayLink(null, null);
             }
@@ -1621,9 +1678,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // is normally on-screen so an unfocused-but-visible link is cheap, and
             // split panes render smoothly. macOS uses upstream's rule in
             // syncDisplayLink.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
+            if (comptime builtin.target.os.tag == .ios or
+                builtin.target.os.tag == .maccatalyst or
+                builtin.target.os.tag == .visionos)
             link: {
                 const display_link = self.display_link orelse break :link;
                 if (visible) {
@@ -1669,14 +1726,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        /// Create or update the display link and match it to the current
-        /// surface state.
+        /// Create the display link if needed, then ask it to match the
+        /// current surface state: bound to `display_id` if one is given,
+        /// and running only while the surface is visible and has
+        /// something to draw (rebuilt cells or a running animation).
         ///
-        /// Must be called on the render thread and must NOT be called
-        /// while holding `draw_mutex`. Stopping a CVDisplayLink is a
-        /// blocking join on CoreVideo's IO thread, and the apprt calls
-        /// `drawFrame` (which takes `draw_mutex`) from the CoreAnimation
-        /// layer display path on the main thread.
+        /// `draw_now` is required the first time this is called, since
+        /// creating the link needs the handle its callback will notify.
+        /// Later calls can pass null.
+        ///
+        /// Must be called on the render thread. This never blocks. The
+        /// display link applies the requested state on the main thread
+        /// shortly after, because starting and stopping a CVDisplayLink
+        /// anywhere else can deadlock against CoreVideo's own display
+        /// reconfiguration handling. See `renderer/DisplayLink.zig`
+        /// for the full explanation.
         fn syncDisplayLink(
             self: *Self,
             display_id: ?u32,
@@ -1684,79 +1748,30 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ) void {
             if (comptime DisplayLink == void) return;
 
-            const display_link = self.display_link orelse display_link: {
-                // Lazy creation is macOS-only: CVDisplayLink needs the draw_now
-                // async that only setMacOSDisplayID supplies, and `macos.video`
-                // is `void` off macOS, so this must be comptime-eliminated
-                // rather than merely unreachable. The iOS/visionOS CADisplayLink
-                // is created eagerly in init instead.
-                if (comptime builtin.os.tag != .macos) return;
+            // ROOTSHELL: the iOS-family CADisplayLink is created eagerly in
+            // init (it needs no draw_now to exist) and is owned by setVisible
+            // and reconcileLinkIdleLocked, so none of the macOS rules below
+            // apply to it.
+            if (comptime ios_family) {
+                const display_link = self.display_link orelse return;
 
-                if (!self.config.vsync) return;
+                // Wire the renderer wake callback before start() queues ticks
+                // on the main run loop, while the renderer thread's async is
+                // stable.
                 const callback = draw_now orelse return;
-                const result = macos.video.DisplayLink.createWithActiveCGDisplays() catch |err| {
-                    // A locked macOS session can temporarily have no active
-                    // displays. Rendering can continue without vsync and a
-                    // later display update will retry this method.
-                    log.warn("error creating display link; using fallback rendering err={}", .{err});
-                    return;
-                };
-                result.setOutputCallback(
+                display_link.setOutputCallback(
                     xev.Async,
                     &displayLinkCallback,
                     callback,
                 ) catch |err| {
                     log.warn("error configuring display link err={}", .{err});
-                    result.release();
                     return;
                 };
 
-                self.display_link = result;
-                log.info("created display link", .{});
-                break :display_link result;
-            };
-
-            // The eagerly-created iOS-family link needs its renderer wake
-            // callback too. The lazy macOS branch above only configures newly
-            // created CVDisplayLinks. Wire this before start() queues ticks on
-            // the main run loop, while the renderer thread's async is stable.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
-            {
-                if (draw_now) |callback| {
-                    display_link.setOutputCallback(
-                        xev.Async,
-                        &displayLinkCallback,
-                        callback,
-                    ) catch |err| {
-                        log.warn("error configuring display link err={}", .{err});
-                        return;
-                    };
-                }
-            }
-
-            // Also macOS-only: CADisplayLink auto-tracks its display and has no
-            // setCurrentCGDisplay.
-            if (comptime builtin.os.tag == .macos) {
-                if (display_id) |id| {
-                    log.info("updating display link display id={}", .{id});
-                    display_link.setCurrentCGDisplay(id) catch |err| {
-                        log.warn("error setting display link display id err={}", .{err});
-                    };
-                }
-            }
-
-            // ROOTSHELL: iOS-family links are owned by setVisible and
-            // reconcileLinkIdleLocked. The rule below reads isRunning(), which
-            // lags the async main-queue start/stop here: a start is skipped
-            // while a stop is queued, stranding the frame. Only loopEnter
-            // (draw_now set) syncs, with the fork's visible && focused rule.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
-            {
-                if (draw_now == null) return;
+                // Upstream's rule reads isRunning(), which lags the async
+                // main-queue start/stop here: a start is skipped while a stop
+                // is queued, stranding the frame. Only loopEnter (draw_now
+                // set) syncs, with the fork's visible && focused rule.
                 if (self.visible and self.focused) {
                     display_link.start() catch {};
                 } else {
@@ -1765,19 +1780,38 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 return;
             }
 
+            const display_link = self.display_link orelse display_link: {
+                if (!self.config.vsync) return;
+                const callback = draw_now orelse return;
+                const result = DisplayLink.create(
+                    self.alloc,
+                    xev.Async,
+                    &displayLinkCallback,
+                    callback,
+                ) catch |err| {
+                    // A locked macOS session can temporarily have no active
+                    // displays. Rendering continues without vsync and the
+                    // next call to this function tries again.
+                    log.warn("error creating display link; using fallback rendering err={}", .{err});
+                    return;
+                };
+
+                self.display_link = result;
+                log.info("created display link", .{});
+                break :display_link result;
+            };
+
+            if (display_id) |id| display_link.setDisplay(id);
+
             const should_run =
                 // Non-visible windows never vsync
                 self.visible and
-                // Only vsync if we have cell changes or animation
-                (self.cells_rebuilt or self.animationWake() != null);
+                // Only vsync if we have cell or image changes or animation
+                (self.cells_rebuilt or
+                    self.images_rebuilt or
+                    self.animationWake() != null);
 
-            if (should_run) {
-                if (!display_link.isRunning()) {
-                    display_link.start() catch {};
-                }
-            } else {
-                display_link.stop() catch {};
-            }
+            display_link.setRunning(should_run);
         }
 
         /// Set the new font grid.
@@ -1944,6 +1978,36 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :prediction f;
                 };
 
+                // Advance any running Kitty graphics animations to the
+                // frame due now, and remember when the next frame is
+                // due (as an absolute deadline, see animationWake) so
+                // the renderer thread can schedule a wakeup for it.
+                //
+                // This runs before the render state update. Advancing
+                // a frame gives the image a new generation, so the
+                // update then reports placements with the new frame,
+                // and the frame is uploaded and drawn right away.
+                self.kitty_animation_next_ms = next: {
+                    // Likely case: we have no kitty images, so do nothing.
+                    const storage = &state.terminal.screens.active.kitty_images;
+                    if (storage.images.count() == 0) break :next null;
+
+                    const now: std.Io.Timestamp = .now(global.io(), .awake);
+                    const base = self.kitty_animation_clock orelse base: {
+                        self.kitty_animation_clock = now;
+                        break :base now;
+                    };
+                    const now_ms: u64 = @intCast(@divTrunc(
+                        base.durationTo(now).nanoseconds,
+                        std.time.ns_per_ms,
+                    ));
+                    const delay = storage.animationTick(
+                        global.io(),
+                        now_ms,
+                    ) orelse break :next null;
+                    break :next now_ms + delay;
+                };
+
                 const smooth_scroll_y_px = @max(0, state.smooth_scroll_y_px);
                 const smooth_scroll_active = state.smooth_scroll_active;
                 const rubber_band_y_px = state.rubber_band_y_px;
@@ -2050,41 +2114,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :preedit try p.clone(arena_alloc);
                 };
 
-                // Advance any running Kitty graphics animations to the
-                // frame due now, and remember when the next frame is
-                // due (as an absolute deadline, see animationWake) so
-                // the renderer thread can schedule a wakeup for it.
-                // This must happen before the dirty check below:
-                // advancing a frame marks the image state dirty.
-                self.kitty_animation_next_ms = next: {
-                    // Likely case: we have no kitty images, so do nothing.
-                    const storage = &state.terminal.screens.active.kitty_images;
-                    if (storage.images.count() == 0) break :next null;
-
-                    const now: std.Io.Timestamp = .now(global.io(), .awake);
-                    const base = self.kitty_animation_clock orelse base: {
-                        self.kitty_animation_clock = now;
-                        break :base now;
-                    };
-                    const now_ms: u64 = @intCast(@divTrunc(
-                        base.durationTo(now).nanoseconds,
-                        std.time.ns_per_ms,
-                    ));
-                    const delay = storage.animationTick(
-                        global.io(),
-                        now_ms,
-                    ) orelse break :next null;
-                    break :next now_ms + delay;
-                };
-
-                // If we have Kitty graphics data, we enter a SLOW SLOW SLOW path.
-                // We only do this if the Kitty image state is dirty meaning only if
-                // it changes.
-                //
-                // If we have any virtual references, we must also rebuild our
-                // kitty state on every frame because any cell change can move
-                // an image.
-                if (self.images.kittyRequiresUpdate(state.terminal, above_rows)) {
+                // Rebuild our Kitty image placements when the placements
+                // or the images changed. The render state update above
+                // has already positioned every placement, so this is
+                // cheap. Most frames that only change text skip it.
+                if (self.images.kittyRequiresUpdate(
+                    state.terminal,
+                    &self.terminal_state,
+                )) {
                     // We need to grab the draw mutex since this updates
                     // our image state that drawFrame uses.
                     self.draw_mutex.lockUncancelable(global.io());
@@ -2092,12 +2129,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.images.kittyUpdate(
                         self.alloc,
                         state.terminal,
-                        .{
-                            .width = self.grid_metrics.cell_width,
-                            .height = self.grid_metrics.cell_height,
-                        },
-                        above_rows,
+                        &self.terminal_state,
                     );
+                    self.images_rebuilt = true;
                 }
 
                 // Get our OSC8 links we're hovering if we have a mouse.
@@ -2194,7 +2228,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.search_selected_match) |m| {
                     self.terminal_state.updateHighlightsFlattened(
                         self.alloc,
-                        @intFromEnum(HighlightTag.search_match_selected),
+                        @backingInt(HighlightTag.search_match_selected),
                         &.{m.match},
                     ) catch |err| {
                         // Not a critical error, we just won't show highlights.
@@ -2205,7 +2239,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (self.search_matches) |m| {
                     self.terminal_state.updateHighlightsFlattened(
                         self.alloc,
-                        @intFromEnum(HighlightTag.search_match),
+                        @backingInt(HighlightTag.search_match),
                         m.matches,
                     ) catch |err| {
                         // Not a critical error, we just won't show highlights.
@@ -2304,7 +2338,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // If we're on macOS and have glass styles, we remove
                 // the background opacity because the glass effect handles
                 // it.
-                if (comptime builtin.os.tag == .macos) switch (self.config.background_blur) {
+                if (comptime builtin.target.os.tag == .macos) switch (self.config.background_blur) {
                     .@"macos-glass-regular",
                     .@"macos-glass-clear",
                     => self.uniforms.bg_color[3] = 0,
@@ -2339,9 +2373,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             sync: bool,
         ) !void {
             // Everything that touches draw state happens under the draw
-            // mutex. The display link is synced only after the mutex is
-            // released; see `syncDisplayLink` for why it must never be
-            // called with the draw mutex held.
+            // mutex. The display link is synced after the mutex is
+            // released. It doesn't need the lock, and this keeps the
+            // critical section to just drawing.
             const sync_display_link = locked: {
                 self.draw_mutex.lockUncancelable(global.io());
                 defer self.draw_mutex.unlock(global.io());
@@ -2355,9 +2389,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ///
         /// Returns true if the display link should be resynced once the
         /// draw mutex is released. This is only ever true on the no-redraw
-        /// path, which a sync draw never takes, so the main thread's sync
-        /// draws never touch the display link and `syncDisplayLink` stays
-        /// on the render thread.
+        /// path, which a sync draw never takes. Sync draws come from the
+        /// main thread, so this keeps `syncDisplayLink` on the render
+        /// thread as its contract requires.
         fn drawFrameLocked(
             self: *Self,
             sync: bool,
@@ -2433,15 +2467,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 size_changed or
                 swap_chain_rebuilt or
                 self.cells_rebuilt or
+                self.images_rebuilt or
                 shader_animation_active or
                 self.kitty_animation_next_ms != null;
 
             // Display-link idle-pause. Only render-thread draws participate:
             // sync == true means an app-thread caller (resize or explicit draw)
             // drove this draw, and those must not toggle the link.
-            if (comptime builtin.os.tag == .ios or
-                builtin.os.tag == .maccatalyst or
-                builtin.os.tag == .visionos)
+            if (comptime builtin.target.os.tag == .ios or
+                builtin.target.os.tag == .maccatalyst or
+                builtin.target.os.tag == .visionos)
             {
                 if (!sync) self.reconcileLinkIdleLocked(
                     needs_redraw,
@@ -2456,6 +2491,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 return true;
             }
             self.cells_rebuilt = false;
+            self.images_rebuilt = false;
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
@@ -3129,12 +3165,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ).add(self.size.padding);
 
             // Setup our uniforms
-            self.uniforms.projection_matrix = math.ortho2d(
+            self.uniforms.projection_matrix = @bitCast(math.ortho2d(
                 -1 * @as(f32, @floatFromInt(self.size.padding.left)),
                 @floatFromInt(terminal_size.width + self.size.padding.right),
                 @floatFromInt(terminal_size.height + self.size.padding.bottom),
                 -1 * @as(f32, @floatFromInt(self.size.padding.top)),
-            );
+            ));
             self.uniforms.grid_padding = .{
                 @floatFromInt(blank.top),
                 @floatFromInt(blank.right),
@@ -3270,7 +3306,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Cursor style
             const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
             uniforms.previous_cursor_style = uniforms.current_cursor_style;
-            uniforms.current_cursor_style = @as(i32, @intFromEnum(cursor_style));
+            uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
         }
 
         /// Update per-frame custom shader uniforms.
@@ -3957,7 +3993,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         if (x_compare >= hl.range[0] and
                             x_compare <= hl.range[1])
                         {
-                            const tag: HighlightTag = @enumFromInt(hl.tag);
+                            const tag: HighlightTag = @fromBackingInt(hl.tag);
                             break :selected switch (tag) {
                                 .search_match => .search,
                                 .search_match_selected => .search_selected,
@@ -4260,7 +4296,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(sprite),
+                @backingInt(sprite),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -4291,7 +4327,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(font.Sprite.overline),
+                @backingInt(font.Sprite.overline),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -4322,7 +4358,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const render = try self.font_grid.renderGlyph(
                 self.alloc,
                 font.sprite_index,
-                @intFromEnum(font.Sprite.strikethrough),
+                @backingInt(font.Sprite.strikethrough),
                 .{
                     .cell_width = 1,
                     .grid_metrics = self.grid_metrics,
@@ -4450,7 +4486,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :render self.font_grid.renderGlyph(
                         self.alloc,
                         font.sprite_index,
-                        @intFromEnum(sprite),
+                        @backingInt(sprite),
                         .{
                             .cell_width = if (wide) 2 else 1,
                             .grid_metrics = self.grid_metrics,

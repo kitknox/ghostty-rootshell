@@ -2555,6 +2555,21 @@ pub const CAPI = struct {
         return surface.core_surface.renderer.displayLinkLastTickAgeMs();
     }
 
+    /// ROOTSHELL-PERF: copy this surface's renderer counters. Any thread.
+    export fn ghostty_surface_render_stats(
+        surface: *Surface,
+        out: *renderer.perf.Snapshot,
+    ) void {
+        out.* = surface.core_surface.renderer.perfSnapshot();
+        // Wakes are folded on both sides: here, never sent by the IO thread.
+        out.wakes_coalesced += surface.core_surface.renderer_state.output_wakes_suppressed.load(.monotonic);
+    }
+
+    /// ROOTSHELL-PERF: process-wide renderer debug switches (bench only).
+    export fn ghostty_render_debug_set_flags(flags: u32) void {
+        renderer.perf.setFlags(flags);
+    }
+
     /// Set a render-only signed rubber-band offset in pixels.
     export fn ghostty_surface_set_rubber_band_offset(
         surface: *Surface,

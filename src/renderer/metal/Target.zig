@@ -115,6 +115,66 @@ pub fn deinit(self: *Self) void {
     self.texture.release();
 }
 
+/// ROOTSHELL-PERF: where two targets of the same size first differ.
+pub const Difference = struct {
+    x: u32,
+    y: u32,
+    /// Pixel rows that differ anywhere.
+    rows: u32,
+    /// The first differing pixel in `self` and in `other`.
+    want: u32,
+    got: u32,
+};
+
+extern "c" fn IOSurfaceLock(surface: *IOSurface, options: u32, seed: ?*u32) c_int;
+extern "c" fn IOSurfaceUnlock(surface: *IOSurface, options: u32, seed: ?*u32) c_int;
+extern "c" fn IOSurfaceGetBaseAddress(surface: *IOSurface) ?[*]const u8;
+extern "c" fn IOSurfaceGetBytesPerRow(surface: *IOSurface) usize;
+extern "c" fn IOSurfaceGetBytesPerElement(surface: *IOSurface) usize;
+
+/// ROOTSHELL-PERF: compare the pixels of two targets on the CPU. Null when
+/// they are identical, an error when either could not be read. Both must
+/// be finished drawing. Bench only.
+pub fn firstDifference(self: *const Self, other: *const Self) error{Unreadable}!?Difference {
+    if (self.width != other.width or self.height != other.height) {
+        return .{ .x = 0, .y = 0, .rows = @intCast(self.height), .want = 0, .got = 0 };
+    }
+
+    const read_only: u32 = 1; // kIOSurfaceLockReadOnly
+    if (IOSurfaceLock(self.surface, read_only, null) != 0) return error.Unreadable;
+    defer _ = IOSurfaceUnlock(self.surface, read_only, null);
+    if (IOSurfaceLock(other.surface, read_only, null) != 0) return error.Unreadable;
+    defer _ = IOSurfaceUnlock(other.surface, read_only, null);
+
+    const a = IOSurfaceGetBaseAddress(self.surface) orelse return error.Unreadable;
+    const b = IOSurfaceGetBaseAddress(other.surface) orelse return error.Unreadable;
+    const a_stride = IOSurfaceGetBytesPerRow(self.surface);
+    const b_stride = IOSurfaceGetBytesPerRow(other.surface);
+    const bpe = IOSurfaceGetBytesPerElement(self.surface);
+    if (bpe != IOSurfaceGetBytesPerElement(other.surface)) return error.Unreadable;
+    const row_len = self.width * bpe;
+
+    var result: ?Difference = null;
+    for (0..self.height) |y| {
+        const row_a = a[y * a_stride ..][0..row_len];
+        const row_b = b[y * b_stride ..][0..row_len];
+        if (std.mem.eql(u8, row_a, row_b)) continue;
+        if (result) |*r| {
+            r.rows += 1;
+            continue;
+        }
+        const at = std.mem.indexOfDiff(u8, row_a, row_b).? / bpe;
+        result = .{
+            .x = @intCast(at),
+            .y = @intCast(y),
+            .rows = 1,
+            .want = std.mem.readInt(u32, row_a[at * bpe ..][0..4], .little),
+            .got = std.mem.readInt(u32, row_b[at * bpe ..][0..4], .little),
+        };
+    }
+    return result;
+}
+
 /// ROOTSHELL: give up a target whose surface something else still shows or
 /// holds. `deinit` discards the surface's pixels at once; this only drops
 /// our references, so the surface lives on until its last user lets go.

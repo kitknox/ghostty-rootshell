@@ -1440,6 +1440,33 @@ GHOSTTY_API void ghostty_surface_set_frame_rate_range(ghostty_surface_t,
 // / unavailable). running==true with a large tick age == a wedged link.
 GHOSTTY_API bool ghostty_surface_vsync_running(ghostty_surface_t);
 GHOSTTY_API int64_t ghostty_surface_vsync_last_tick_age_ms(ghostty_surface_t);
+// Renderer counters for the render bench (rootshell scripts/render-bench).
+// Every field only goes up; sample twice and subtract. Any thread.
+typedef struct {
+  uint64_t updates;            // frame updates that rebuilt cells
+  uint64_t draws;              // draw requests reaching the renderer
+  uint64_t frames;             // frames committed to the GPU
+  uint64_t frames_partial;     // of those, drawn as dirty-row strips
+  uint64_t frames_skipped;     // draw requests dropped, nothing changed
+  uint64_t rows_drawn;         // grid rows covered by committed frames
+  uint64_t pixels_drawn;       // target pixels covered by committed frames
+  uint64_t gpu_ns;             // GPU execution time of completed frames
+  uint64_t link_ticks;         // display link callbacks
+  uint64_t link_starts;        // display link resumes
+  uint64_t wakes_coalesced;    // output wakes folded into a later update
+  uint64_t verify_frames;      // frames compared against a full redraw
+  uint64_t verify_mismatches;  // of those, how many differed
+  uint64_t verify_bad_x;       // latest mismatch: first differing pixel
+  uint64_t verify_bad_y;
+  uint64_t verify_bad_rows;    // latest mismatch: pixel rows that differ
+} ghostty_render_stats_s;
+GHOSTTY_API void ghostty_surface_render_stats(ghostty_surface_t,
+                                              ghostty_render_stats_s*);
+// Process-wide renderer debug switches, bench only. Bits: 1 redraw even when
+// nothing changed, 2 always redraw the whole target, 4 old display link
+// start rule, 8 draw on every output wake, 16 verify frames against a full
+// redraw, 32 no per-row change tracking.
+GHOSTTY_API void ghostty_render_debug_set_flags(uint32_t);
 GHOSTTY_API void ghostty_surface_scroll_to_row_smooth(ghostty_surface_t, uintptr_t, double);
 GHOSTTY_API void ghostty_surface_set_bottom_inset(ghostty_surface_t, double);
 GHOSTTY_API void ghostty_surface_set_top_inset(ghostty_surface_t, double);

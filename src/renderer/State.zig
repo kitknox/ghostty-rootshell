@@ -67,6 +67,15 @@ bottom_inset_px: u32 = 0,
 /// viewport into the blank region above the first grid row.
 top_inset_px: u32 = 0,
 
+/// ROOTSHELL-COALESCE: the IO thread has woken the renderer for output and
+/// no frame update has picked it up yet. Lets the IO thread send one wake
+/// per frame update instead of one per read. Set by the IO thread, cleared
+/// by the render thread right before it reads the terminal.
+output_wake_pending: std.atomic.Value(bool) = .init(false),
+
+/// ROOTSHELL-PERF: wakes the IO thread did not send because of the above.
+output_wakes_suppressed: std.atomic.Value(u64) = .init(0),
+
 /// The number of threads currently waiting to acquire `mutex` via
 /// `lockDemand`. This is not protected by the mutex; it is read by
 /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to

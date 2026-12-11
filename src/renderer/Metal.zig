@@ -499,6 +499,45 @@ pub fn initAtlasTexture(
     );
 }
 
+/// ROOTSHELL-PERF: a command buffer that is drawn and waited for but never
+/// presented. Used by the bench's verify mode.
+pub const OffscreenFrame = struct {
+    buffer: objc.Object,
+
+    pub inline fn renderPass(
+        self: *const OffscreenFrame,
+        attachments: []const RenderPass.Options.Attachment,
+    ) RenderPass {
+        return RenderPass.begin(.{
+            .attachments = attachments,
+            .command_buffer = self.buffer,
+        });
+    }
+
+    /// Commit and wait for the GPU. False if presentation was revoked and
+    /// nothing was drawn.
+    pub fn finish(self: *const OffscreenFrame) bool {
+        const presentation = rendererpkg.presentation;
+
+        // Its own lease, held until the GPU is done, so a revocation
+        // waits for this work like any other frame.
+        if (!presentation.beginSubmit()) return false;
+        defer presentation.endSubmit();
+
+        const allowed = presentation.lockCommit();
+        if (allowed) self.buffer.msgSend(void, objc.sel("commit"), .{});
+        presentation.unlockCommit();
+        if (!allowed) return false;
+        self.buffer.msgSend(void, objc.sel("waitUntilCompleted"), .{});
+        const status = self.buffer.getProperty(mtl.MTLCommandBufferStatus, "status");
+        return status != .@"error";
+    }
+};
+
+pub fn beginOffscreenFrame(self: *const Metal) OffscreenFrame {
+    return .{ .buffer = self.queue.msgSend(objc.Object, objc.sel("commandBuffer"), .{}) };
+}
+
 /// Begin a frame.
 pub inline fn beginFrame(
     self: *const Metal,

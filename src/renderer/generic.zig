@@ -14,6 +14,8 @@ const math = @import("../math.zig");
 const Surface = @import("../Surface.zig");
 const link = @import("link.zig");
 const redactpkg = @import("redact.zig");
+const perfpkg = @import("perf.zig");
+const damagepkg = @import("damage.zig");
 const cellpkg = @import("cell.zig");
 const noMinContrast = cellpkg.noMinContrast;
 const constraintWidth = cellpkg.constraintWidth;
@@ -173,6 +175,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// being modified, and also when it's being accessed in `drawFrame`.
         draw_mutex: std.Io.Mutex = .init,
 
+        /// ROOTSHELL-PERF: counters for the render bench.
+        perf: perfpkg.Counters = .{},
+
         /// The configuration we need derived from the main config.
         config: DerivedConfig,
 
@@ -251,6 +256,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells for the draw call.
         cells_rebuilt: bool = false,
 
+        /// ROOTSHELL-DAMAGE: fingerprints of the rows last built into `cells`
+        /// (indexed like its rows) and of the cursor, the rows that changed
+        /// since the last committed frame, and that frame's uniforms and
+        /// target config. All under draw_mutex.
+        row_prints: []damagepkg.Fingerprint = &.{},
+        row_prints_valid: bool = false,
+        cursor_print: CursorPrint = .{},
+        damage: damagepkg.Rows = .{},
+        drawn_uniforms: ?shaderpkg.Uniforms = null,
+        drawn_target_config: usize = 0,
+
+        /// ROOTSHELL-DAMAGE: set from any thread when the screen may not
+        /// show the last committed frame (dropped or failed frame, refresh).
+        damage_invalid: std.atomic.Value(bool) = .init(false),
+
+        /// ROOTSHELL-PERF: spare frame resources for the bench's verify
+        /// mode. Null unless that mode has run. Under draw_mutex.
+        verify_state: ?FrameState = null,
+
         /// Set to true after the Kitty image placements are rebuilt. Like
         /// `cells_rebuilt`, this means the next frame must be drawn. This
         /// matters when the images change but no cell does, for example
@@ -319,6 +343,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// ROOTSHELL: awake-clock nanoseconds of the latest app scroll input
         /// (0 = none). Written on the app thread, read on the render thread.
         scroll_input_ns: std.atomic.Value(i64) = .init(0),
+
+        /// ROOTSHELL-COALESCE: awake-clock nanoseconds of the latest user
+        /// input (0 = none). Written on the app thread.
+        user_input_ns: std.atomic.Value(i64) = .init(0),
+
+        /// ROOTSHELL-DAMAGE: awake-clock nanoseconds of the latest frames
+        /// with damage, newest at `damage_times_next - 1`. Their rate
+        /// decides whether the display link is worth running. Render
+        /// thread only, under draw_mutex.
+        damage_times: [link_fast_frames]i64 = @splat(0),
+        damage_times_next: usize = 0,
 
         /// ROOTSHELL: awake-clock nanoseconds since which each swap chain
         /// surface has been seen in use without a break (0 = free), and
@@ -410,6 +445,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             search_match,
             search_match_selected,
         };
+
+        /// ROOTSHELL-DAMAGE: the cursor as last built: a hash of its cells
+        /// and uniforms, and the rows it touches.
+        const CursorPrint = struct {
+            hash: u64 = 0,
+            rows: ?damagepkg.Span = null,
+        };
         /// Swap chain which maintains multiple copies of the state needed to
         /// render a frame, so that we can start building the next frame while
         /// the previous frame is still being processed on the GPU.
@@ -497,6 +539,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// Custom shader state, this is null if we have no custom shaders.
             custom_shader_state: ?CustomShaderState = null,
+
+            /// ROOTSHELL-DAMAGE: rows changed since `target` was last drawn,
+            /// and the uniforms it was drawn with. A new target needs it all.
+            damage: damagepkg.Rows = .{},
+            drawn_uniforms: ?shaderpkg.Uniforms = null,
 
             const UniformBuffer = Buffer(shaderpkg.Uniforms);
             const CellBgBuffer = Buffer(shaderpkg.CellBg);
@@ -591,6 +638,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const target = try api.initTarget(width, height);
                 self.target.deinit();
                 self.target = target;
+                self.damage.markFull();
             }
         };
 
@@ -898,7 +946,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .padding_extend = .{},
                     .min_contrast = options.config.min_contrast,
                     .cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
-                    .cursor_color = undefined,
+                    // Defined from the start: frames are compared by value.
+                    .cursor_color = @splat(0),
                     .bg_color = .{
                         options.config.background.r,
                         options.config.background.g,
@@ -1008,6 +1057,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
             if (self.redact) |*r| r.deinit();
+            self.alloc.free(self.row_prints);
 
             self.latest_frame.deinit(global.io());
 
@@ -1477,6 +1527,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
         }
 
+        /// ROOTSHELL-COALESCE: true while display link ticks will keep
+        /// coming: the link is ticking and nothing has asked it to stop.
+        pub fn vsyncPacing(self: *const Self) bool {
+            if (comptime DisplayLink == void) return false;
+            const display_link = self.display_link orelse return false;
+            if (comptime ios_family) {
+                return display_link.desiredRunning() and
+                    display_link.isTicking(vsync_stale_ms);
+            }
+            return display_link.isRunning();
+        }
+
         /// Force a wedged display link to resume ticking. iOS/visionOS only
         /// (the wedge is a CADisplayLink phenomenon); no-op elsewhere. The link
         /// rate-limits the actual re-kick internally.
@@ -1511,6 +1573,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.scroll_input_ns.store(@intCast(now.nanoseconds), .monotonic);
         }
 
+        /// ROOTSHELL-COALESCE: how long after input its echo is drawn the
+        /// moment it arrives. Covers a slow round trip to a remote host.
+        const input_active_ms: i64 = 300;
+
+        /// ROOTSHELL-COALESCE: the user typed, clicked or pasted. Any thread.
+        pub fn noteUserInput(self: *Self) void {
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            self.user_input_ns.store(@intCast(now.nanoseconds), .monotonic);
+        }
+
+        /// ROOTSHELL-COALESCE: true while output is likely an echo of input.
+        pub fn inputActive(self: *const Self) bool {
+            const last = self.user_input_ns.load(.monotonic);
+            if (last == 0) return false;
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            const elapsed: i64 = @as(i64, @intCast(now.nanoseconds)) - last;
+            return elapsed < input_active_ms * std.time.ns_per_ms;
+        }
+
         /// ROOTSHELL: true while the app's scroll view drives the viewport.
         /// Each scroll update then draws directly and the iOS-family link stays
         /// parked: a running link drops UIKit's deceleration to 60 Hz and below,
@@ -1536,6 +1617,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// on cheap direct draws.
         const link_restart_burst_ms: u64 = 100;
 
+        /// ROOTSHELL-DAMAGE: frames that change only a few rows (a spinner,
+        /// a clock, an echo) are cheap to draw directly, and a running link
+        /// holds the display at a high refresh rate between them. They
+        /// start the link only once this many arrive within this window,
+        /// which is about 40 a second.
+        const link_fast_frames = 8;
+        const link_fast_window_ms: i64 = 200;
+
+        /// ROOTSHELL-DAMAGE: at most this share of the grid's rows counts
+        /// as a few rows.
+        const link_small_damage_divisor = 4;
+
         /// Display-link idle-pause bookkeeping, called from every
         /// render-thread drawFrame on iOS/visionOS (caller holds draw_mutex).
         /// Damage frames stamp activity and may restart a paused link;
@@ -1552,11 +1645,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// which also resets any idle pause.
         fn reconcileLinkIdleLocked(
             self: *Self,
-            damaged: bool,
+            any_damage: bool,
+            small_damage: bool,
             shader_animation_active: bool,
         ) void {
             const display_link = self.display_link orelse return;
             const now: std.Io.Timestamp = .now(global.io(), .awake);
+
+            // ROOTSHELL-DAMAGE: small damage counts toward the link only
+            // when it keeps coming fast. Otherwise it is drawn directly and
+            // the link idles out below as if nothing had happened.
+            const damaged = damaged: {
+                if (!any_damage) break :damaged false;
+                const now_ns: i64 = @intCast(now.nanoseconds);
+                const oldest = self.damage_times[self.damage_times_next];
+                self.damage_times[self.damage_times_next] = now_ns;
+                self.damage_times_next = (self.damage_times_next + 1) % link_fast_frames;
+                if (!small_damage or perfpkg.flags().legacy_link) break :damaged true;
+                break :damaged oldest != 0 and
+                    now_ns - oldest <= link_fast_window_ms * std.time.ns_per_ms;
+            };
 
             // Cursor effects are short, high-fidelity bursts. Start the link
             // immediately for them (rather than waiting for a second damage
@@ -1625,6 +1733,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
         }
 
+        /// ROOTSHELL-PERF: counters for the render bench. Any thread.
+        pub fn perfSnapshot(self: *const Self) perfpkg.Snapshot {
+            var result = self.perf.snapshot();
+            if (comptime ios_family) {
+                if (self.display_link) |display_link| {
+                    result.link_ticks = display_link.tick_count.load(.monotonic);
+                    result.link_starts = display_link.start_count.load(.monotonic);
+                }
+            }
+            return result;
+        }
+
         /// Callback when the focus changes for the terminal this is rendering.
         ///
         /// Must be called on the render thread.
@@ -1654,6 +1774,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// frames can be presented.
         pub fn setPresentationHealth(self: *Self, health: Health) void {
             self.presentation_health.store(health, .seq_cst);
+
+            // ROOTSHELL-DAMAGE: the apprt could not show a frame, or can
+            // again. Either way the next one must be drawn and handed over.
+            self.invalidateDamage();
         }
 
         /// Returns how well frames can be presented.
@@ -1671,6 +1795,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 defer self.draw_mutex.unlock(global.io());
                 self.visible = visible;
             }
+
+            // ROOTSHELL-DAMAGE: the app asserts visibility to recover a
+            // surface, so the frame that follows must really present.
+            if (visible) self.invalidateDamage();
             // iOS/visionOS: occlusion is the reliable, non-droppable signal;
             // focus delivery is gated and droppable. A visible surface keeps its
             // link running REGARDLESS of focus — else a dropped/raced focus(true)
@@ -1718,6 +1846,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // frees all GPU resources.
                 sc.deinit();
                 self.swap_chain = null;
+            }
+            if (self.verify_state) |*v| {
+                v.deinit();
+                self.verify_state = null;
             }
 
             // Release the shaders as well if we're unrealized.
@@ -1832,6 +1964,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.grayscale_modified = 0;
                 frame.color_modified = 0;
             };
+            if (self.verify_state) |*frame| {
+                frame.grayscale_modified = 0;
+                frame.color_modified = 0;
+            }
 
             // Get our metrics from the grid. This doesn't require a lock because
             // the metrics are never recalculated.
@@ -2427,6 +2563,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // chain. The app-thread display callback (layer bounds change)
             // and ghostty_surface_draw bypass Thread.drawFrame's gate.
             if (!self.visible) return false;
+            perfpkg.Counters.add(&self.perf.draws, 1);
 
             // ROOTSHELL-PRESENT: a backgrounded iOS app must never submit GPU
             // work. The lease passes to frameCompleted once the frame commits.
@@ -2463,10 +2600,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Mac Catalyst Core Animation calls display() often enough that
             // including it means constant redundant redraws.
             const shader_animation_active = self.shaderAnimationActive();
+
+            // ROOTSHELL-DAMAGE: the screen may not show the last frame.
+            if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
+
+            // ROOTSHELL-DAMAGE: rebuilt cells that came out the same as the
+            // last committed frame need no new frame.
+            const cells_changed = self.cells_rebuilt and !self.frameUnchanged();
+            const skipped = self.cells_rebuilt and !cells_changed;
+            if (skipped) {
+                self.cells_rebuilt = false;
+                perfpkg.Counters.add(&self.perf.frames_skipped, 1);
+            }
+
             const needs_redraw =
                 size_changed or
                 swap_chain_rebuilt or
-                self.cells_rebuilt or
+                cells_changed or
                 self.images_rebuilt or
                 shader_animation_active or
                 self.kitty_animation_next_ms != null;
@@ -2480,22 +2630,33 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             {
                 if (!sync) self.reconcileLinkIdleLocked(
                     needs_redraw,
+                    self.damageIsSmall(size_changed or swap_chain_rebuilt),
                     shader_animation_active,
                 );
             }
 
             if (!needs_redraw) {
+                // ROOTSHELL-PERF: a skipped frame claims the screen is current.
+                if (skipped and perfpkg.flags().verify) {
+                    self.verifyAgainstFullRedraw(&swap_chain.frames[swap_chain.frame_index].target);
+                }
+
                 // Ask our caller to resync the display link once the draw
                 // mutex is released, because we can probably pause the
                 // display link at this point.
                 return true;
             }
+            // ROOTSHELL-DAMAGE: an image change can touch any row.
+            if (self.images_rebuilt) self.damage.markFull();
+
             self.cells_rebuilt = false;
             self.images_rebuilt = false;
 
             // Wait for a frame to be available.
             const frame = swap_chain.nextFrame();
             errdefer swap_chain.releaseFrame();
+            // ROOTSHELL-DAMAGE: a frame that failed part way is not trusted.
+            errdefer self.invalidateDamage();
             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
 
             // ROOTSHELL: frame_sema only tracks the GPU; Core Animation can
@@ -2555,6 +2716,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     // Whatever holds the old surface may still read its pixels.
                     frame.target.deinitStillInUse();
                     frame.target = fresh;
+                    frame.damage.markFull();
                     self.surface_busy_since_ns[target_index] = 0;
                 }
             }
@@ -2621,44 +2783,58 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try self.updateCustomShaderUniformsForFrame();
 
             // Setup our frame data
-            try frame.uniforms.sync(&.{self.uniforms});
-            try frame.cells_bg.sync(self.cells.bg_cells);
-            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            const fg_count = try self.syncFrameData(frame);
 
-            // If our background image buffer has changed, sync it.
-            if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
-                try frame.bg_image_buffer.sync(&.{self.bg_image_buffer});
-
-                frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
-            }
-
-            // If our font atlas changed, sync the texture data
-            texture: {
-                const modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                if (modified <= frame.grayscale_modified) break :texture;
-                self.font_grid.lock.lockSharedUncancelable(global.io());
-                defer self.font_grid.lock.unlockShared(global.io());
-                frame.grayscale_modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
-            }
-            texture: {
-                const modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                if (modified <= frame.color_modified) break :texture;
-                self.font_grid.lock.lockSharedUncancelable(global.io());
-                defer self.font_grid.lock.unlockShared(global.io());
-                frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
-                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
-            }
+            // ROOTSHELL-DAMAGE: fold what changed since the last frame into
+            // every surface, then redraw only what this one is missing. A
+            // frame with images, a background image, an overlay or custom
+            // shaders always redraws in full, and so does the frame after.
+            //
+            // Checked again here: a frame can fail while this one waited for
+            // its surface, and that surface may be the one it left undefined.
+            if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
+            for (&swap_chain.frames) |*f| f.damage.merge(&self.damage);
+            const layered = self.hasLayeredContent() or frame.custom_shader_state != null;
+            var span_buf: [damagepkg.max_spans]damagepkg.Span = undefined;
+            const strips: ?[]const damagepkg.Span = strips: {
+                if (comptime !has_strips) break :strips null;
+                if (perfpkg.flags().no_partial) break :strips null;
+                if (layered) break :strips null;
+                const drawn = frame.drawn_uniforms orelse break :strips null;
+                if (!uniformsMatchExceptCursor(drawn, self.uniforms)) break :strips null;
+                break :strips frame.damage.spans(&span_buf);
+            };
+            frame.damage.clear();
+            frame.drawn_uniforms = self.uniforms;
+            self.drawn_uniforms = self.uniforms;
+            self.drawn_target_config = self.target_config_modified;
+            if (layered) self.damage.markFull() else self.damage.clear();
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);
             // Keep pending cursor work on any preparation/encoding failure.
             // Retire it only after complete has submitted the successful frame.
             var frame_encoded = false;
+            // ROOTSHELL-PERF: what this frame covers, counted once committed.
+            var drawn: DrawnStats = .{
+                .rows = self.cells.size.rows,
+                .pixels = @as(u64, self.size.screen.width) * self.size.screen.height,
+            };
             defer {
                 // Every committed frame reaches frameCompleted, which ends the lease.
                 presentation_lease_handed_off = true;
-                frame_ctx.complete(sync);
+                // ROOTSHELL-PRESENT: a revoked frame is dropped uncommitted.
+                const completed = frame_ctx.complete(sync);
+                const committed = if (@TypeOf(completed) == bool) completed else true;
+                if (committed and frame_encoded) {
+                    perfpkg.Counters.add(&self.perf.frames, 1);
+                    perfpkg.Counters.add(&self.perf.frames_partial, @intFromBool(drawn.partial));
+                    perfpkg.Counters.add(&self.perf.rows_drawn, drawn.rows);
+                    perfpkg.Counters.add(&self.perf.pixels_drawn, drawn.pixels);
+
+                    // ROOTSHELL-PERF: the reference frame queues behind this one.
+                    if (perfpkg.flags().verify) self.verifyAgainstFullRedraw(&frame.target);
+                }
                 self.cursor_animation_active = cursorAnimationPendingAfterFrame(
                     self.cursor_animation_active,
                     self.cursor_animation_duration,
@@ -2667,7 +2843,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
             }
 
-            {
+            const drew_strips = if (comptime has_strips) drew: {
+                const spans = strips orelse break :drew false;
+                // ROOTSHELL-DAMAGE: keep the target's pixels and redraw the
+                // damaged rows only.
+                var pass = frame_ctx.renderPass(&.{.{
+                    .target = .{ .target = frame.target },
+                }});
+                defer pass.complete();
+                drawn = self.drawStrips(&pass, frame, spans);
+                break :drew true;
+            } else false;
+
+            if (!drew_strips) {
                 var pass = frame_ctx.renderPass(&.{.{
                     .target = if (frame.custom_shader_state) |state|
                         .{ .texture = state.back_texture }
@@ -2677,95 +2865,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }});
                 defer pass.complete();
 
-                // First we draw our background image, if we have one.
-                // The bg image shader also draws the main bg color.
-                //
-                // Otherwise, if we don't have a background image, we
-                // draw the background color by itself in its own step.
-                //
-                // NOTE: We don't use the clear_color for this because that
-                //       would require us to do color space conversion on the
-                //       CPU-side. In the future when we have utilities for
-                //       that we should remove this step and use clear_color.
-
-                if (self.bg_image) |img| switch (img) {
-                    .ready => |texture| pass.step(.{
-                        .pipeline = self.shaders.pipelines.bg_image,
-                        .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{frame.bg_image_buffer.buffer},
-                        .textures = &.{texture},
-                        .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    }),
-                    else => {},
-                } else {
-                    pass.step(.{
-                        .pipeline = self.shaders.pipelines.bg_color,
-                        .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{ null, frame.cells_bg.buffer },
-                        .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    });
-                }
-
-                // Then we draw any kitty images that need
-                // to be behind text AND cell backgrounds.
-                self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .kitty_below_bg,
-                );
-
-                // Then we draw any opaque cell backgrounds.
-                pass.step(.{
-                    .pipeline = self.shaders.pipelines.cell_bg,
-                    .uniforms = frame.uniforms.buffer,
-                    .buffers = &.{ null, frame.cells_bg.buffer },
-                    .draw = .{ .type = .triangle, .vertex_count = 3 },
-                });
-
-                // Kitty images between cell backgrounds and text.
-                self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .kitty_below_text,
-                );
-
-                // Text.
-                pass.step(.{
-                    .pipeline = self.shaders.pipelines.cell_text,
-                    .uniforms = frame.uniforms.buffer,
-                    .buffers = &.{
-                        frame.cells.buffer,
-                        frame.cells_bg.buffer,
-                    },
-                    .textures = &.{
-                        frame.grayscale,
-                        frame.color,
-                    },
-                    .draw = .{
-                        .type = .triangle_strip,
-                        .vertex_count = 4,
-                        .instance_count = fg_count,
-                    },
-                });
-
-                // Kitty images in front of text.
-                self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .kitty_above_text,
-                );
-
-                // Debug overlay. We do this before any custom shader state
-                // because our debug overlay is aligned with the grid.
-                if (self.overlay != null) self.images.draw(
-                    &self.api,
-                    self.shaders.pipelines.image,
-                    &pass,
-                    .overlay,
-                );
+                self.drawFullPass(&pass, frame, fg_count);
             }
 
             // If we have custom shaders, then we render them.
@@ -2804,6 +2904,352 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return false;
         }
 
+        /// Copy the current cells, uniforms and font atlases into a frame's
+        /// GPU resources. Returns the number of text cells.
+        fn syncFrameData(self: *Self, frame: *FrameState) !usize {
+            // Setup our frame data
+            try frame.uniforms.sync(&.{self.uniforms});
+            try frame.cells_bg.sync(self.cells.bg_cells);
+            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+
+            // If our background image buffer has changed, sync it.
+            if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
+                try frame.bg_image_buffer.sync(&.{self.bg_image_buffer});
+
+                frame.bg_image_buffer_modified = self.bg_image_buffer_modified;
+            }
+
+            // If our font atlas changed, sync the texture data
+            texture: {
+                const modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
+                if (modified <= frame.grayscale_modified) break :texture;
+                self.font_grid.lock.lockSharedUncancelable(global.io());
+                defer self.font_grid.lock.unlockShared(global.io());
+                frame.grayscale_modified = self.font_grid.atlas_grayscale.modified.load(.monotonic);
+                try self.syncAtlasTexture(&self.font_grid.atlas_grayscale, &frame.grayscale);
+            }
+            texture: {
+                const modified = self.font_grid.atlas_color.modified.load(.monotonic);
+                if (modified <= frame.color_modified) break :texture;
+                self.font_grid.lock.lockSharedUncancelable(global.io());
+                defer self.font_grid.lock.unlockShared(global.io());
+                frame.color_modified = self.font_grid.atlas_color.modified.load(.monotonic);
+                try self.syncAtlasTexture(&self.font_grid.atlas_color, &frame.color);
+            }
+
+            return fg_count;
+        }
+
+        /// The steps of a full redraw of the cell grid and everything
+        /// layered with it, into a cleared pass.
+        fn drawFullPass(
+            self: *Self,
+            pass: *RenderPass,
+            frame: *const FrameState,
+            fg_count: usize,
+        ) void {
+            // First we draw our background image, if we have one.
+            // The bg image shader also draws the main bg color.
+            //
+            // Otherwise, if we don't have a background image, we
+            // draw the background color by itself in its own step.
+            //
+            // NOTE: We don't use the clear_color for this because that
+            //       would require us to do color space conversion on the
+            //       CPU-side. In the future when we have utilities for
+            //       that we should remove this step and use clear_color.
+
+            if (self.bg_image) |img| switch (img) {
+                .ready => |texture| pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_image,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{frame.bg_image_buffer.buffer},
+                    .textures = &.{texture},
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                }),
+                else => {},
+            } else {
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_color,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+            }
+
+            // Then we draw any kitty images that need
+            // to be behind text AND cell backgrounds.
+            self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .kitty_below_bg,
+            );
+
+            // Then we draw any opaque cell backgrounds.
+            pass.step(.{
+                .pipeline = self.shaders.pipelines.cell_bg,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{ null, frame.cells_bg.buffer },
+                .draw = .{ .type = .triangle, .vertex_count = 3 },
+            });
+
+            // Kitty images between cell backgrounds and text.
+            self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .kitty_below_text,
+            );
+
+            // Text.
+            pass.step(.{
+                .pipeline = self.shaders.pipelines.cell_text,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{
+                    frame.cells.buffer,
+                    frame.cells_bg.buffer,
+                },
+                .textures = &.{
+                    frame.grayscale,
+                    frame.color,
+                },
+                .draw = .{
+                    .type = .triangle_strip,
+                    .vertex_count = 4,
+                    .instance_count = fg_count,
+                },
+            });
+
+            // Kitty images in front of text.
+            self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .kitty_above_text,
+            );
+
+            // Debug overlay. We do this before any custom shader state
+            // because our debug overlay is aligned with the grid.
+            if (self.overlay != null) self.images.draw(
+                &self.api,
+                self.shaders.pipelines.image,
+                pass,
+                .overlay,
+            );
+        }
+
+        /// ROOTSHELL-PERF: the rows and target pixels one frame covers.
+        const DrawnStats = struct {
+            partial: bool = false,
+            rows: u64,
+            pixels: u64,
+        };
+
+        /// ROOTSHELL-DAMAGE: whether the graphics API can clip a pass and
+        /// draw a range of instances, which drawing in strips needs.
+        const has_strips = @hasDecl(RenderPass, "setScissor");
+
+        /// ROOTSHELL-DAMAGE: redraw strips of rows into a pass that kept
+        /// the target's pixels. Each strip gets the steps of a full frame in
+        /// the same order, clipped to the strip, so its pixels come out the
+        /// same as a full redraw. bg_color does not blend, so it also
+        /// erases what was there.
+        ///
+        /// Only frames without layered content are drawn this way.
+        fn drawStrips(
+            self: *Self,
+            pass: *RenderPass,
+            frame: *const FrameState,
+            spans: []const damagepkg.Span,
+        ) DrawnStats {
+            const rows: usize = self.cells.size.rows;
+            const lists = self.cells.fg_rows;
+
+            // Text cells are drawn in list order: the cursor's first list,
+            // each row, the cursor's last list. A strip only needs the rows
+            // whose glyphs can reach it, which is the strip's own rows plus
+            // the furthest any row overflows.
+            var max_below: usize = 0;
+            var max_above: usize = 0;
+            const prints_valid = self.row_prints_valid and
+                self.row_prints.len == rows and
+                lists.len == rows + 2;
+            if (prints_valid) for (self.row_prints) |print| {
+                max_below = @max(max_below, print.below);
+                max_above = @max(max_above, print.above);
+            };
+
+            var rows_drawn: u64 = 0;
+            var pixels_drawn: u64 = 0;
+            for (spans) |span| {
+                const strip = damagepkg.stripPixels(
+                    span,
+                    rows,
+                    self.grid_metrics.cell_height,
+                    @intFromFloat(self.uniforms.grid_padding[0]),
+                    self.size.padding.top,
+                    @intFromFloat(self.uniforms.smooth_scroll_offset),
+                    self.size.screen.height,
+                ) orelse continue;
+                pass.setScissor(0, strip.y, self.size.screen.width, strip.height);
+                rows_drawn += span.hi - span.lo + 1;
+                pixels_drawn += @as(u64, self.size.screen.width) * strip.height;
+
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_color,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.cell_bg,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+
+                // The lists to draw, as ranges of the frame's cell buffer.
+                const first_row: usize = if (prints_valid) @as(usize, span.lo) -| max_below else 0;
+                const last_row: usize = if (prints_valid) @min(span.hi + max_above, rows - 1) else rows - 1;
+                var ranges: [3]struct { start: usize, len: usize } = @splat(.{ .start = 0, .len = 0 });
+                var offset: usize = 0;
+                for (lists, 0..) |list, i| {
+                    const len = list.items.len;
+                    defer offset += len;
+                    const range = if (i == 0)
+                        &ranges[0]
+                    else if (i == rows + 1)
+                        &ranges[2]
+                    else if (i - 1 >= first_row and i - 1 <= last_row)
+                        &ranges[1]
+                    else
+                        continue;
+                    if (range.len == 0) range.start = offset;
+                    range.len += len;
+                }
+                for (ranges) |range| pass.step(.{
+                    .pipeline = self.shaders.pipelines.cell_text,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{
+                        frame.cells.buffer,
+                        frame.cells_bg.buffer,
+                    },
+                    .textures = &.{
+                        frame.grayscale,
+                        frame.color,
+                    },
+                    .draw = .{
+                        .type = .triangle_strip,
+                        .vertex_count = 4,
+                        .instance_count = range.len,
+                        .base_instance = range.start,
+                    },
+                });
+            }
+
+            return .{ .partial = true, .rows = rows_drawn, .pixels = pixels_drawn };
+        }
+
+        /// ROOTSHELL-PERF: bench check. Draw the current state in full into
+        /// a spare target and compare it, byte for byte, with `shown`: the
+        /// target just drawn in strips, or the one on screen when a frame
+        /// was skipped. Caller holds draw_mutex and a presentation lease.
+        fn verifyAgainstFullRedraw(self: *Self, shown: *const Target) void {
+            if (comptime !@hasDecl(GraphicsAPI, "beginOffscreenFrame")) return;
+            // Shader output depends on time.
+            if (self.has_custom_shaders) return;
+
+            const state: *FrameState = if (self.verify_state) |*v| v else state: {
+                self.verify_state = FrameState.init(self.api, false) catch return;
+                break :state &self.verify_state.?;
+            };
+            if (state.target.width != shown.width or
+                state.target.height != shown.height or
+                state.target_config_modified != self.target_config_modified)
+            {
+                state.resize(self.api, shown.width, shown.height) catch return;
+                state.target_config_modified = self.target_config_modified;
+            }
+            const fg_count = self.syncFrameData(state) catch return;
+
+            var offscreen = self.api.beginOffscreenFrame();
+            {
+                var pass = offscreen.renderPass(&.{.{
+                    .target = .{ .target = state.target },
+                    .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                }});
+                defer pass.complete();
+                self.drawFullPass(&pass, state, fg_count);
+            }
+            if (!offscreen.finish()) return;
+
+            // Counted only once both targets were drawn and read back.
+            const difference = state.target.firstDifference(shown) catch return;
+            perfpkg.Counters.add(&self.perf.verify_frames, 1);
+            if (difference) |diff| {
+                perfpkg.Counters.add(&self.perf.verify_mismatches, 1);
+                self.perf.verify_bad_x.store(diff.x, .monotonic);
+                self.perf.verify_bad_y.store(diff.y, .monotonic);
+                self.perf.verify_bad_rows.store(diff.rows, .monotonic);
+                log.err("render verify: target differs from a full redraw first=({},{}) rows={} want={x} got={x}", .{
+                    diff.x, diff.y, diff.rows, diff.want, diff.got,
+                });
+            }
+        }
+
+        /// ROOTSHELL-DAMAGE: true when the cells just rebuilt would draw
+        /// the same pixels as the last committed frame.
+        fn frameUnchanged(self: *const Self) bool {
+            if (perfpkg.flags().no_damage_skip) return false;
+            if (!self.damage.isEmpty()) return false;
+            if (self.hasLayeredContent()) return false;
+            if (self.reinitialize_shaders) return false;
+            if (self.drawn_target_config != self.target_config_modified) return false;
+            const drawn = self.drawn_uniforms orelse return false;
+            return std.meta.eql(drawn, self.uniforms);
+        }
+
+        /// ROOTSHELL-DAMAGE: true when the frame about to be drawn changes
+        /// only a few rows of the last one.
+        fn damageIsSmall(self: *const Self, target_changed: bool) bool {
+            if (target_changed or self.images_rebuilt) return false;
+            if (self.kitty_animation_next_ms != null) return false;
+            if (self.damage.full or self.hasLayeredContent()) return false;
+            const drawn = self.drawn_uniforms orelse return false;
+            if (!uniformsMatchExceptCursor(drawn, self.uniforms)) return false;
+            const rows: usize = self.cells.size.rows;
+            return self.damage.count() <= @max(2, rows / link_small_damage_divisor);
+        }
+
+        /// ROOTSHELL-DAMAGE: content drawn outside the cell grid's own
+        /// steps. Frames with any of it always redraw in full.
+        fn hasLayeredContent(self: *const Self) bool {
+            return self.has_custom_shaders or
+                self.overlay != null or
+                self.bg_image != null or
+                self.images.kitty_placements.items.len > 0 or
+                self.images.overlay_placements.items.len > 0;
+        }
+
+        /// ROOTSHELL-DAMAGE: the cursor uniforms only affect the cursor's
+        /// rows, which noteDamage tracks. Any other difference is global.
+        fn uniformsMatchExceptCursor(a: shaderpkg.Uniforms, b: shaderpkg.Uniforms) bool {
+            var x = a;
+            var y = b;
+            inline for (.{ &x, &y }) |u| {
+                u.cursor_pos = .{ 0, 0 };
+                u.cursor_color = .{ 0, 0, 0, 0 };
+                u.bools.cursor_wide = false;
+            }
+            return std.meta.eql(x, y);
+        }
+
+        /// ROOTSHELL-DAMAGE: the next frame redraws in full. Any thread.
+        pub fn invalidateDamage(self: *Self) void {
+            self.damage_invalid.store(true, .monotonic);
+        }
+
         // Callback from the graphics API when a frame is completed.
         pub fn frameCompleted(
             self: *Self,
@@ -2821,6 +3267,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }, .{ .forever = {} });
             }
 
+            // ROOTSHELL-DAMAGE: a failed frame left its target undefined.
+            // Before the release below: teardown waits on that semaphore,
+            // and may free the renderer as soon as it is posted.
+            if (health != .healthy) self.invalidateDamage();
+
             // Always release our semaphore. The swap chain is
             // guaranteed to exist here: it is only torn down after
             // waiting for all in-flight frames to complete, and this
@@ -2835,6 +3286,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// ROOTSHELL-PRESENT: the graphics API dropped an encoded frame
         /// uncommitted because presentation was revoked. Health is unchanged.
         pub fn frameCancelled(self: *Self) void {
+            // ROOTSHELL-DAMAGE: the target was never drawn.
+            self.invalidateDamage();
             self.swap_chain.?.releaseFrame();
             renderer.presentation.endSubmit();
         }
@@ -3544,6 +3997,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 new_size.columns = state.cols;
                 try self.cells.resize(self.alloc, new_size);
 
+                // ROOTSHELL-DAMAGE: one fingerprint per row. The grid has
+                // already changed size, so a failure here must not abort:
+                // noteDamage reads a wrong length as full damage.
+                self.row_prints_valid = false;
+                if (self.alloc.realloc(self.row_prints, new_size.rows)) |prints| {
+                    self.row_prints = prints;
+                } else |_| {}
+
                 // Update our uniforms accordingly, otherwise
                 // our background cells will be out of place.
                 self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
@@ -3574,6 +4035,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // From this point on we never fail. We produce some kind of
             // working terminal state, even if incorrect.
             errdefer comptime unreachable;
+
+            // ROOTSHELL-DAMAGE: the rows rebuilt below, to compare afterwards.
+            var touched: TouchedRows = .empty;
 
             // Get our row data from our state
             const row_data = state.row_data.slice();
@@ -3638,6 +4102,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                     // Clear the cells if the row is dirty
                     self.cells.clear(y);
+                    if (y < damagepkg.max_rows) touched.set(y);
                 }
 
                 // Unmark the dirty state in our render state.
@@ -3817,13 +4282,134 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }
             }
 
+            // ROOTSHELL-DAMAGE: after the cursor and preedit, which add cells.
+            self.noteDamage(rebuild, &touched);
+
             // Update that our cells rebuilt
             self.cells_rebuilt = true;
+            perfpkg.Counters.add(&self.perf.updates, 1);
 
             // Log some things
             // log.debug("rebuildCells complete cached_runs={}", .{
             //     self.font_shaper_cache.count(),
             // });
+        }
+
+        const TouchedRows = std.StaticBitSet(damagepkg.max_rows);
+
+        /// ROOTSHELL-DAMAGE: compare the rows just rebuilt, and the cursor,
+        /// with what was built before, and record what really changed. A
+        /// row rewritten with the same content is not damage.
+        fn noteDamage(self: *Self, rebuild: bool, touched: *const TouchedRows) void {
+            const rows: usize = self.cells.size.rows;
+            if (rows != self.row_prints.len or
+                rows + 2 != self.cells.fg_rows.len or
+                rows > damagepkg.max_rows or
+                perfpkg.flags().no_tracking)
+            {
+                // Rows drawn from here on are not fingerprinted.
+                self.row_prints_valid = false;
+                self.damage.markFull();
+                return;
+            }
+
+            if (rebuild or !self.row_prints_valid) {
+                self.row_prints_valid = true;
+                for (self.row_prints, 0..) |*print, y| print.* = self.rowPrint(y);
+                self.cursor_print = self.cursorPrint();
+                self.damage.markFull();
+                return;
+            }
+
+            var it = touched.iterator(.{});
+            while (it.next()) |y| {
+                if (y >= rows) break;
+                const old = self.row_prints[y];
+                const new = self.rowPrint(y);
+                self.row_prints[y] = new;
+                if (std.meta.eql(old, new)) continue;
+                new.damage(old, y, rows, &self.damage);
+            }
+
+            // The cursor moves and blinks without dirtying a row.
+            const old = self.cursor_print;
+            const new = self.cursorPrint();
+            self.cursor_print = new;
+            if (!std.meta.eql(old, new)) {
+                if (old.rows) |span| self.damage.mark(span.lo, span.hi, rows);
+                if (new.rows) |span| self.damage.mark(span.lo, span.hi, rows);
+            }
+        }
+
+        /// The bytes of a text cell that hold data. The rest is padding,
+        /// which is not initialized and must stay out of the hash.
+        const cell_text_data_len = len: {
+            const T = shaderpkg.CellText;
+            const len = @offsetOf(T, "bools") + @sizeOf(@FieldType(T, "bools"));
+            assert(len == 30);
+            break :len len;
+        };
+
+        /// Folds one text cell into a row's fingerprint.
+        fn printCell(
+            self: *const Self,
+            hasher: *std.hash.Wyhash,
+            print: *damagepkg.Fingerprint,
+            cell: *const shaderpkg.CellText,
+        ) void {
+            hasher.update(std.mem.asBytes(cell)[0..cell_text_data_len]);
+
+            // The quad as the vertex shader places it, relative to its row.
+            const cell_height = self.grid_metrics.cell_height;
+            const top = @as(i64, cell_height) - cell.bearings[1];
+            print.extend(top, top + cell.glyph_size[1], cell_height);
+        }
+
+        fn rowPrint(self: *const Self, y: usize) damagepkg.Fingerprint {
+            const cols: usize = self.cells.size.columns;
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(std.mem.sliceAsBytes(self.cells.bg_cells[y * cols ..][0..cols]));
+            var print: damagepkg.Fingerprint = .{};
+            for (self.cells.fg_rows[y + 1].items) |*cell| self.printCell(&hasher, &print, cell);
+            print.hash = hasher.final();
+            return print;
+        }
+
+        /// The cursor's own cells, the uniforms that recolor the glyph under
+        /// it, and the rows either one reaches.
+        fn cursorPrint(self: *const Self) CursorPrint {
+            const rows: usize = self.cells.size.rows;
+            var hasher: std.hash.Wyhash = .init(0);
+            var lo: usize = std.math.maxInt(usize);
+            var hi: usize = 0;
+
+            for ([_]usize{ 0, rows + 1 }) |list| {
+                for (self.cells.fg_rows[list].items) |*cell| {
+                    var print: damagepkg.Fingerprint = .{};
+                    self.printCell(&hasher, &print, cell);
+                    const y: usize = cell.grid_pos[1];
+                    lo = @min(lo, y -| print.above);
+                    hi = @max(hi, y + print.below);
+                }
+            }
+
+            const pos = self.uniforms.cursor_pos;
+            if (pos[1] < rows) {
+                hasher.update(std.mem.asBytes(&pos));
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_color));
+                hasher.update(&.{@intFromBool(self.uniforms.bools.cursor_wide)});
+                const print = self.row_prints[pos[1]];
+                lo = @min(lo, @as(usize, pos[1]) -| print.above);
+                hi = @max(hi, @as(usize, pos[1]) + print.below);
+            }
+
+            return .{
+                .hash = hasher.final(),
+                .rows = if (lo > hi) null else .{
+                    .lo = @intCast(@min(lo, damagepkg.max_rows - 1)),
+                    .hi = @intCast(@min(hi, damagepkg.max_rows - 1)),
+                },
+            };
         }
 
         fn rebuildRow(

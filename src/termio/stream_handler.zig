@@ -433,7 +433,21 @@ pub const StreamHandler = struct {
     /// isn't guaranteed to happen immediately but it will happen as soon as
     /// practical.
     pub inline fn queueRender(self: *StreamHandler) !void {
-        try self.renderer_wakeup.notify();
+        // ROOTSHELL-COALESCE: the renderer already knows output is pending.
+        // The bench's no_coalesce switch restores a wake per read.
+        const pending = &self.renderer_state.output_wake_pending;
+        if (renderer.perf.flags().no_coalesce) {
+            pending.store(false, .release);
+            return self.renderer_wakeup.notify();
+        }
+        if (pending.swap(true, .acq_rel)) {
+            _ = self.renderer_state.output_wakes_suppressed.fetchAdd(1, .monotonic);
+            return;
+        }
+        self.renderer_wakeup.notify() catch |err| {
+            pending.store(false, .release);
+            return err;
+        };
     }
 
     /// Background for OSC 11 replies: a program's OSC 11 override, then

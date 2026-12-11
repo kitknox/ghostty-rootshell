@@ -92,6 +92,10 @@ pub const IOSDisplayLink = struct {
     /// requestKick.
     last_kick_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
+    /// ROOTSHELL-PERF: ticks delivered and times resumed, for the render bench.
+    tick_count: std.atomic.Value(u64) = .init(0),
+    start_count: std.atomic.Value(u64) = .init(0),
+
     /// Runtime-adjustable preferred frame-rate range (the power/battery
     /// lever), packed via packRange. One atomic, not three: written from the
     /// render thread via setFrameRateRange, read on the main run loop when
@@ -369,6 +373,7 @@ pub const IOSDisplayLink = struct {
         link.msgSend(void, objc.sel("setPaused:"), .{false});
 
         self.running.store(true, .monotonic);
+        _ = self.start_count.fetchAdd(1, .monotonic);
         // Grace stamp: treat a freshly started link as "ticking" until real
         // ticks begin, so the stale-vsync self-heal doesn't fire on startup.
         self.last_tick_ms.store(self.nowMs(), .monotonic);
@@ -611,6 +616,7 @@ pub const IOSDisplayLink = struct {
                     // treats a link that reports `running` but hasn't ticked
                     // recently as dead and stops deferring presents to it.
                     link.last_tick_ms.store(link.nowMs(), .monotonic);
+                    _ = link.tick_count.fetchAdd(1, .monotonic);
                     if (callback_fn) |cb| {
                         cb(link, callback_ctx);
                     }

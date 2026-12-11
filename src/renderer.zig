@@ -23,6 +23,8 @@ pub const Overlay = @import("renderer/Overlay.zig");
 pub const redact = @import("renderer/redact.zig");
 // ROOTSHELL-PRESENT: app-wide GPU presentation gate.
 pub const presentation = @import("renderer/presentation.zig");
+// ROOTSHELL-PERF: render bench counters and switches.
+pub const perf = @import("renderer/perf.zig");
 // ROOTSHELL-PREDICT: typing prediction overlay for remote sessions.
 pub const predict = @import("renderer/predict.zig");
 pub const Thread = @import("renderer/Thread.zig");
@@ -71,6 +73,7 @@ test {
     _ = message;
     _ = predict;
     _ = presentation;
+    _ = @import("renderer/damage.zig");
     _ = redact;
     _ = shadertoy;
     _ = size;

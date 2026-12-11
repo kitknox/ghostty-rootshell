@@ -833,7 +833,8 @@ pub fn initWithOptions(
             .backend = backend,
             .mailbox = io_mailbox,
             .renderer_state = &self.renderer_state,
-            .renderer_wakeup = render_thread.wakeup,
+            // ROOTSHELL-COALESCE: output wakes are folded into fewer frames.
+            .renderer_wakeup = render_thread.output_wakeup,
             .renderer_mailbox = render_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
         });
@@ -1073,6 +1074,13 @@ fn queueIo(
 
             else => {},
         }
+    }
+
+    // ROOTSHELL-COALESCE: bytes for the pty are user input, mostly. The
+    // renderer draws their echo without the output coalescing delay.
+    switch (msg) {
+        .write_small, .write_stable, .write_alloc => self.renderer.noteUserInput(),
+        else => {},
     }
 
     self.io.queueMessage(msg, mutex);
@@ -3281,6 +3289,7 @@ pub fn setPredictionUnderline(self: *Surface, enabled: bool) !void {
 /// keyCallback. Never paste or terminal replies. Call before sending them.
 /// Bulk text (a composed message) isn't modeled, keeping the lock short.
 pub fn predictionInput(self: *Surface, data: []const u8) void {
+    self.renderer.noteUserInput();
     if (!self.prediction_enabled or data.len == 0) return;
     if (self.inputSuppressed()) {
         self.prediction_receipt = false;
@@ -4527,6 +4536,10 @@ pub fn refreshCallback(self: *Surface) !void {
     // Crash metadata in case we crash in here
     crash.sentry.thread_state = self.crashThreadState();
     defer crash.sentry.thread_state = null;
+
+    // ROOTSHELL-DAMAGE: an explicit refresh redraws and presents in full,
+    // even if the renderer thinks nothing changed.
+    self.renderer.invalidateDamage();
 
     // The point of this callback is to schedule a render, so do that.
     try self.queueRender();

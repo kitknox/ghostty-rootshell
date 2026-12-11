@@ -78,6 +78,16 @@ fn bufferCompleted(
         else => .healthy,
     };
 
+    // ROOTSHELL-PERF: GPU execution time of this frame.
+    {
+        const start = buffer.getProperty(f64, "GPUStartTime");
+        const end = buffer.getProperty(f64, "GPUEndTime");
+        if (end > start and start > 0) {
+            const ns: u64 = @intFromFloat((end - start) * std.time.ns_per_s);
+            _ = block.renderer.perf.gpu_ns.fetchAdd(ns, .monotonic);
+        }
+    }
+
     // If the frame is healthy, present it. ROOTSHELL-PRESENT: unless a
     // revocation timed out waiting on this frame.
     if (health == .healthy and presentation.isAllowed()) {
@@ -98,6 +108,9 @@ fn bufferCompleted(
         ) catch |err| {
             log.err("Failed to present render target: err={}", .{err});
         };
+    } else {
+        // ROOTSHELL-DAMAGE: drawn but never shown.
+        block.renderer.invalidateDamage();
     }
 
     block.renderer.frameCompleted(health);
@@ -118,13 +131,15 @@ pub inline fn renderPass(
 /// Complete this frame and present the target.
 ///
 /// If `sync` is true, this will block until the frame is presented.
-pub inline fn complete(self: *Self, sync: bool) void {
+///
+/// ROOTSHELL-PRESENT: returns false if the frame was dropped uncommitted.
+pub inline fn complete(self: *Self, sync: bool) bool {
     // ROOTSHELL-PRESENT: the commit is exclusive with revocation. Revoked
     // since admission: drop the encoded buffer uncommitted, so no GPU work.
     if (!presentation.lockCommit()) {
         presentation.unlockCommit();
         self.block.renderer.frameCancelled();
-        return;
+        return false;
     }
 
     // If we don't need to complete synchronously,
@@ -150,4 +165,6 @@ pub inline fn complete(self: *Self, sync: bool) void {
         self.block.sync = true;
         CompletionBlock.invoke(&self.block, .{self.buffer.value});
     }
+
+    return true;
 }

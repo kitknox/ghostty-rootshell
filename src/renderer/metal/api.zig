@@ -414,6 +414,13 @@ pub const MTLClearColor = extern struct {
     alpha: f64,
 };
 
+pub const MTLScissorRect = extern struct {
+    x: c_ulong,
+    y: c_ulong,
+    width: c_ulong,
+    height: c_ulong,
+};
+
 pub const MTLViewport = extern struct {
     x: f64,
     y: f64,

@@ -45,6 +45,16 @@ wakeup_c: xev.Completion = .{},
 stop: xev.Async,
 stop_c: xev.Completion = .{},
 
+/// ROOTSHELL-COALESCE: terminal output wakes the renderer here instead of
+/// `wakeup`. Each wake used to rebuild and draw a frame at once; these are
+/// folded into one frame update per display link tick, or per short timer
+/// window while the link is parked. See `outputWakeupCallback`.
+output_wakeup: xev.Async,
+output_wakeup_c: xev.Completion = .{},
+output_h: xev.Timer,
+output_c: xev.Completion = .{},
+output_c_cancel: xev.Completion = .{},
+
 /// The timer used for animations (custom shaders, Kitty graphics).
 /// Normal rendering is driven by wakeup messages instead.
 render_h: xev.Timer,
@@ -100,6 +110,10 @@ flags: packed struct {
     /// This is true when the view is focused. This defaults to true
     /// and it is up to the apprt to set the correct value.
     focused: bool = true,
+
+    /// ROOTSHELL-COALESCE: output arrived that no frame update has
+    /// picked up yet. `output_h` is armed while this is set.
+    output_pending: bool = false,
 } = .{},
 
 /// Current cursor blink alpha for animated blink modes (breathing, etc.).
@@ -143,6 +157,12 @@ pub fn init(
     var stop_h = try xev.Async.init();
     errdefer stop_h.deinit();
 
+    // ROOTSHELL-COALESCE: terminal output wakes and their timer.
+    var output_wakeup_h = try xev.Async.init();
+    errdefer output_wakeup_h.deinit();
+    var output_timer = try xev.Timer.init();
+    errdefer output_timer.deinit();
+
     // The primary timer for rendering.
     var render_h = try xev.Timer.init();
     errdefer render_h.deinit();
@@ -164,6 +184,8 @@ pub fn init(
         .config = .init(config),
         .loop = loop,
         .wakeup = wakeup_h,
+        .output_wakeup = output_wakeup_h,
+        .output_h = output_timer,
         .stop = stop_h,
         .render_h = render_h,
         .draw_now = draw_now,
@@ -189,6 +211,8 @@ pub fn init(
 pub fn deinit(self: *Thread) void {
     self.stop.deinit();
     self.wakeup.deinit();
+    self.output_wakeup.deinit();
+    self.output_h.deinit();
     self.render_h.deinit();
     self.draw_now.deinit();
     self.cursor_h.deinit();
@@ -242,6 +266,7 @@ fn threadMain_(self: *Thread) !void {
 
     // Start the async handlers
     self.wakeup.wait(&self.loop, &self.wakeup_c, Thread, self, wakeupCallback);
+    self.output_wakeup.wait(&self.loop, &self.output_wakeup_c, Thread, self, outputWakeupCallback);
     self.stop.wait(&self.loop, &self.stop_c, Thread, self, stopCallback);
     self.draw_now.wait(&self.loop, &self.draw_now_c, Thread, self, drawNowCallback);
 
@@ -547,8 +572,12 @@ fn drawFrame(self: *Thread, now: bool) void {
     // the stale link, stop trusting it for this frame (fall through and draw
     // directly), and request a forced re-kick to restore vsync. On macOS and a
     // healthy iOS link, vsyncTicking() == hasVsync(), so this defers as before.
+    //
+    // ROOTSHELL-COALESCE: a link that has been asked to stop is not trusted
+    // either. Its last tick may already have fired, and the frame deferred
+    // to it would wait for an unrelated wake. The kick is refused for it.
     if (!now and self.renderer.hasVsync()) {
-        if (self.renderer.vsyncTicking()) return;
+        if (self.renderer.vsyncPacing()) return;
         self.renderer.requestVsyncKick();
     }
 
@@ -601,6 +630,92 @@ fn wakeupCallback(
     return .rearm;
 }
 
+/// ROOTSHELL-COALESCE: how long output waits for more output before it is
+/// drawn while the display link is parked. A TUI repaint that arrives as a
+/// few writes then becomes one frame instead of several partial ones.
+const output_coalesce_ms: u64 = 6;
+
+/// ROOTSHELL-COALESCE: with the display link ticking, its next tick picks
+/// the output up. This timer only covers a link that stops before it does.
+const output_link_fallback_ms: u64 = 40;
+
+/// ROOTSHELL-COALESCE: terminal output arrived. Output often comes as many
+/// small reads, and a frame update per read mostly builds frames nobody
+/// sees. So only note that output is pending and let one of these pick it
+/// up: the next display link tick, the coalesce timer, or right now when
+/// the user is typing and the echo should not wait.
+fn outputWakeupCallback(
+    self_: ?*Thread,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Async.WaitError!void,
+) xev.CallbackAction {
+    _ = r catch |err| {
+        log.err("error in output wakeup err={}", .{err});
+        return .rearm;
+    };
+
+    const t = self_.?;
+
+    // The IO thread also wakes us to drain messages it is blocked on.
+    t.drainMailbox() catch |err|
+        log.err("error draining mailbox err={}", .{err});
+
+    if (rendererpkg.perf.flags().no_coalesce) {
+        _ = renderCallback(t, undefined, undefined, {});
+        t.compression.wake(t);
+        return .rearm;
+    }
+
+    if (t.flags.output_pending) {
+        rendererpkg.perf.Counters.add(&t.renderer.perf.wakes_coalesced, 1);
+        return .rearm;
+    }
+
+    const link_ticking = t.renderer.vsyncPacing();
+    if (!link_ticking and t.renderer.inputActive()) {
+        _ = renderCallback(t, undefined, undefined, {});
+        t.compression.wake(t);
+        return .rearm;
+    }
+
+    t.flags.output_pending = true;
+    t.output_h.reset(
+        &t.loop,
+        &t.output_c,
+        &t.output_c_cancel,
+        if (link_ticking) output_link_fallback_ms else output_coalesce_ms,
+        Thread,
+        t,
+        outputTimerCallback,
+    );
+
+    return .rearm;
+}
+
+fn outputTimerCallback(
+    self_: ?*Thread,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    _ = r catch |err| switch (err) {
+        error.Canceled => return .disarm,
+        else => unreachable,
+    };
+    const t: *Thread = self_ orelse return .disarm;
+
+    // A display link tick already picked the output up.
+    if (!t.flags.output_pending) return .disarm;
+    t.flags.output_pending = false;
+
+    // A display link that let this timer expire is not delivering ticks,
+    // so this frame is drawn without waiting for it.
+    t.render(true);
+    t.compression.wake(t);
+    return .disarm;
+}
+
 fn drawNowCallback(
     self_: ?*Thread,
     _: *xev.Loop,
@@ -612,8 +727,18 @@ fn drawNowCallback(
         return .rearm;
     };
 
-    // Draw immediately
     const t = self_.?;
+
+    // ROOTSHELL-COALESCE: build the frame for the output that arrived
+    // since the last tick, once, right before it is drawn.
+    if (t.flags.output_pending) {
+        t.flags.output_pending = false;
+        t.state.output_wake_pending.store(false, .release);
+        t.updateFrame();
+        t.compression.wake(t);
+    }
+
+    // Draw immediately
     t.drawFrame(true);
 
     // A display-link draw can discover a cursor position change while it is
@@ -643,6 +768,17 @@ fn renderCallback(
         return .disarm;
     };
 
+    t.render(false);
+    return .disarm;
+}
+
+/// Update the frame data and draw it. With `now`, draw even if a display
+/// link is pacing draws.
+fn render(t: *Thread, now: bool) void {
+    // ROOTSHELL-COALESCE: output from here on needs a new wake. Cleared
+    // before the terminal is read, so nothing written meanwhile is lost.
+    t.state.output_wake_pending.store(false, .release);
+
     // If the display is now unrealized, release GPU resources now
     // we're on the render thread, and do not try to update and draw
     // this frame.
@@ -651,29 +787,36 @@ fn renderCallback(
         defer t.renderer.draw_mutex.unlock(global.io());
 
         t.renderer.releaseGpuResources();
-        return .disarm;
+        return;
     }
 
     // If we're not visible there's no point spending CPU rebuilding cells —
     // we'll catch up when the .visible mailbox message flips us back on.
     // Kitty graphics animations pause with us and resume on visibility.
-    if (!t.flags.visible) return .disarm;
+    if (!t.flags.visible) return;
+
+    // ROOTSHELL-COALESCE: this update covers any pending output too.
+    t.flags.output_pending = false;
 
     // Update our frame data
-    t.renderer.updateFrame(
-        t.state,
-        t.flags.cursor_blink_visible,
-        t.cursor_blink_alpha,
-    ) catch |err|
-        log.warn("error rendering err={}", .{err});
+    t.updateFrame();
 
     // Draw
-    t.drawFrame(false);
+    t.drawFrame(now);
 
     // Schedule the next animation wake, if the renderer needs one.
     t.armAnimationTimer();
+}
 
-    return .disarm;
+/// Rebuild the renderer's frame data from the terminal.
+fn updateFrame(self: *Thread) void {
+    if (!self.renderer.display_realized or !self.flags.visible) return;
+    self.renderer.updateFrame(
+        self.state,
+        self.flags.cursor_blink_visible,
+        self.cursor_blink_alpha,
+    ) catch |err|
+        log.warn("error rendering err={}", .{err});
 }
 
 /// Schedule the animation timer for the renderer's next animation

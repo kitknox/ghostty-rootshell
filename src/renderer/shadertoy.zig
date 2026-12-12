@@ -10,6 +10,14 @@ const global = @import("../global.zig");
 
 const log = std.log.scoped(.shadertoy);
 
+/// Explicit opt-in for bundled cursor shaders. A finite duration alone
+/// doesn't imply a shader leaves the terminal unchanged between moves.
+pub const CursorEffect = enum {
+    none,
+    trail,
+    overlay,
+};
+
 /// Metadata extracted from shader source during loading.
 /// Used to determine animation behavior and optimization strategies.
 pub const ShaderMetadata = struct {
@@ -17,6 +25,7 @@ pub const ShaderMetadata = struct {
     cursor_animation_duration: ?f32,
     /// True if shader uses iTime for continuous full-screen effects (not just cursor).
     is_continuous: bool,
+    cursor_effect: CursorEffect = .none,
 };
 
 /// A loaded shader with its compiled source and metadata.
@@ -57,6 +66,15 @@ pub fn analyzeShader(src: []const u8) ShaderMetadata {
         } else if (metadata.cursor_animation_duration.? >= 10.0) {
             // Very long duration = treat as continuous
             metadata.is_continuous = true;
+        }
+    }
+
+    if (uses_cursor and !metadata.is_continuous and metadata.cursor_animation_duration != null) {
+        const header = std.mem.sliceTo(src, '\n');
+        if (std.mem.eql(u8, header, "// rootshell: cursor-trail")) {
+            metadata.cursor_effect = .trail;
+        } else if (std.mem.eql(u8, header, "// rootshell: cursor-overlay")) {
+            metadata.cursor_effect = .overlay;
         }
     }
 
@@ -726,6 +744,14 @@ test "analyzeShader cursor with duration" {
     const metadata = analyzeShader(src);
     try testing.expectEqual(@as(?f32, 0.5), metadata.cursor_animation_duration);
     try testing.expectEqual(false, metadata.is_continuous);
+}
+
+test "analyzeShader only optimizes explicitly marked finite cursor effects" {
+    const src = "const float DURATION = 0.35; float age = iTime - iTimeCursorChange;";
+    try std.testing.expectEqual(CursorEffect.none, analyzeShader(src).cursor_effect);
+    try std.testing.expectEqual(CursorEffect.trail, analyzeShader("// rootshell: cursor-trail\n" ++ src).cursor_effect);
+    try std.testing.expectEqual(CursorEffect.overlay, analyzeShader("// rootshell: cursor-overlay\n" ++ src).cursor_effect);
+    try std.testing.expectEqual(CursorEffect.none, analyzeShader("// rootshell: cursor-trail\nfloat age = iTime - iTimeCursorChange;").cursor_effect);
 }
 
 test "analyzeShader continuous time-based" {

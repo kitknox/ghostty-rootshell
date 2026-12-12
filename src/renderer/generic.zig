@@ -85,6 +85,14 @@ const CustomShaderWakeMode = enum {
     watchdog,
 };
 
+fn cursorEffectNeedsPass(effect: shadertoy.CursorEffect, scrolling: bool, animating: bool) bool {
+    return switch (effect) {
+        .none => true, // Unmarked shaders and chains always run.
+        .trail => !scrolling and animating,
+        .overlay => !scrolling,
+    };
+}
+
 fn cursorAnimationMayStart(mode: configpkg.CustomShaderAnimation, focused: bool) bool {
     return switch (mode) {
         .false => false,
@@ -391,6 +399,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
+
+        /// Only a standalone cursor effect may bypass post-processing.
+        cursor_effect: shadertoy.CursorEffect = .none,
 
         /// Maximum cursor animation duration across all loaded shaders (seconds).
         /// null means continuous animation is required (no finite duration).
@@ -1140,14 +1151,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.shaders = shaders;
             self.has_custom_shaders = has_custom_shaders;
+            self.cursor_effect = if (loaded_shaders.len == 1) loaded_shaders[0].metadata.cursor_effect else .none;
             self.cursor_animation_duration = max_duration;
             self.has_continuous_shader = has_continuous;
             self.cursor_animation_active = false;
-            self.custom_shader_uniforms.previous_cursor = self.custom_shader_uniforms.current_cursor;
-            self.custom_shader_uniforms.previous_cursor_color = self.custom_shader_uniforms.current_cursor_color;
-            if (max_duration) |duration| {
-                self.custom_shader_uniforms.cursor_change_time = self.custom_shader_uniforms.time - duration - 0.001;
-            }
+            self.resetCursorTrail();
 
             // Log animation configuration
             if (has_custom_shaders) {
@@ -1648,6 +1656,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             any_damage: bool,
             small_damage: bool,
             shader_animation_active: bool,
+            scrolling: bool,
         ) void {
             const display_link = self.display_link orelse return;
             const now: std.Io.Timestamp = .now(global.io(), .awake);
@@ -1687,7 +1696,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // Scroll mode keeps the link parked; idle rules resume after it.
-            if (self.scrollActive()) {
+            if (scrolling) {
                 if (damaged) self.last_damage = now;
                 if (display_link.desiredRunning())
                     display_link.stop() catch {};
@@ -2600,6 +2609,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Mac Catalyst Core Animation calls display() often enough that
             // including it means constant redundant redraws.
             const shader_animation_active = self.shaderAnimationActive();
+            // UIKit drives scroll frames. Keep a pending final redraw, but
+            // don't start the display link for a trail we're about to erase.
+            const scrolling = self.scrollActive();
 
             // ROOTSHELL-DAMAGE: the screen may not show the last frame.
             if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
@@ -2631,7 +2643,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (!sync) self.reconcileLinkIdleLocked(
                     needs_redraw,
                     self.damageIsSmall(size_changed or swap_chain_rebuilt),
-                    shader_animation_active,
+                    shader_animation_active and !(scrolling and self.cursor_effect != .none),
+                    scrolling,
                 );
             }
 
@@ -2780,7 +2793,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try self.uploadBackgroundImage();
 
             // Update per-frame custom shader uniforms.
-            try self.updateCustomShaderUniformsForFrame();
+            try self.updateCustomShaderUniformsForFrame(scrolling);
+
+            // Keep the scratch textures for the next move, but draw straight
+            // into the target whenever the effect has nothing to contribute.
+            const shader_state: ?*CustomShaderState = if (self.has_custom_shaders and
+                cursorEffectNeedsPass(self.cursor_effect, scrolling, self.cursor_animation_active))
+                &frame.custom_shader_state.?
+            else
+                null;
 
             // Setup our frame data
             const fg_count = try self.syncFrameData(frame);
@@ -2794,7 +2815,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // its surface, and that surface may be the one it left undefined.
             if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
             for (&swap_chain.frames) |*f| f.damage.merge(&self.damage);
-            const layered = self.hasLayeredContent() or frame.custom_shader_state != null;
+            const layered = self.hasLayeredContent();
             var span_buf: [damagepkg.max_spans]damagepkg.Span = undefined;
             const strips: ?[]const damagepkg.Span = strips: {
                 if (comptime !has_strips) break :strips null;
@@ -2857,7 +2878,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (!drew_strips) {
                 var pass = frame_ctx.renderPass(&.{.{
-                    .target = if (frame.custom_shader_state) |state|
+                    .target = if (shader_state) |state|
                         .{ .texture = state.back_texture }
                     else
                         .{ .target = frame.target },
@@ -2869,7 +2890,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             // If we have custom shaders, then we render them.
-            if (frame.custom_shader_state) |*state| {
+            if (shader_state) |state| {
                 // Sync our uniforms.
                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
 
@@ -3225,7 +3246,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// ROOTSHELL-DAMAGE: content drawn outside the cell grid's own
         /// steps. Frames with any of it always redraw in full.
         fn hasLayeredContent(self: *const Self) bool {
-            return self.has_custom_shaders or
+            // Conservatively count overlays as layered even during scroll,
+            // so the first frame afterwards restores the whole overlay.
+            return (self.has_custom_shaders and cursorEffectNeedsPass(self.cursor_effect, false, self.cursor_animation_active)) or
                 self.overlay != null or
                 self.bg_image != null or
                 self.images.kitty_placements.items.len > 0 or
@@ -3762,10 +3785,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
         }
 
+        /// Rebase without scheduling a trail. A pending animation still
+        /// needs this clean frame to be submitted before it can retire.
+        fn resetCursorTrail(self: *Self) void {
+            const uniforms = &self.custom_shader_uniforms;
+            uniforms.previous_cursor = uniforms.current_cursor;
+            uniforms.previous_cursor_color = uniforms.current_cursor_color;
+            if (self.cursor_animation_duration) |duration| {
+                uniforms.cursor_change_time = uniforms.time - duration - 0.001;
+            }
+        }
+
         /// Update per-frame custom shader uniforms.
         ///
         /// This should be called exactly once per frame, inside `drawFrame`.
-        fn updateCustomShaderUniformsForFrame(self: *Self) !void {
+        fn updateCustomShaderUniformsForFrame(self: *Self, scrolling: bool) !void {
             // We only need to do this if we have custom shaders.
             if (!self.has_custom_shaders) return;
 
@@ -3803,6 +3837,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 0,
             };
 
+            const suppress_trail = scrolling and self.cursor_effect != .none;
             if (self.cells.getCursorGlyph()) |cursor| {
                 const cursor_width: f32 = @floatFromInt(cursor.glyph_size[0]);
                 const cursor_height: f32 = @floatFromInt(cursor.glyph_size[1]);
@@ -3861,29 +3896,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @as(f32, @floatFromInt(cursor.color[3])) / 255.0,
                 };
 
-                const cursor_changed: bool =
-                    !std.meta.eql(new_cursor, uniforms.current_cursor) or
-                    !std.meta.eql(cursor_color, uniforms.current_cursor_color);
-
-                if (cursor_changed) {
-                    uniforms.previous_cursor = uniforms.current_cursor;
+                const moved = !std.meta.eql(new_cursor, uniforms.current_cursor);
+                const color_changed = !std.meta.eql(cursor_color, uniforms.current_cursor_color);
+                if (moved or color_changed) {
                     uniforms.previous_cursor_color = uniforms.current_cursor_color;
-                    uniforms.current_cursor = new_cursor;
                     uniforms.current_cursor_color = cursor_color;
-                    if (cursorAnimationMayStart(self.config.custom_shader_animation, self.focused)) {
+                }
+
+                // Blinking changes the glyph alpha, but doesn't move a trail.
+                if (moved or (self.cursor_effect == .none and color_changed)) {
+                    uniforms.previous_cursor = uniforms.current_cursor;
+                    uniforms.current_cursor = new_cursor;
+                    const has_origin = self.cursor_effect == .none or uniforms.previous_cursor[3] > 0;
+                    if (!suppress_trail and has_origin and
+                        cursorAnimationMayStart(self.config.custom_shader_animation, self.focused))
+                    {
                         uniforms.cursor_change_time = uniforms.time;
                         self.cursor_animation_active = self.cursor_animation_duration != null;
-                    } else {
-                        // Damage in an unfocused preview must not create a
-                        // partial trail or extend a tail already finishing.
-                        uniforms.previous_cursor = new_cursor;
-                        uniforms.previous_cursor_color = cursor_color;
-                        if (self.cursor_animation_duration) |duration| {
-                            uniforms.cursor_change_time = uniforms.time - duration - 0.001;
-                        }
+                    } else if (!suppress_trail) {
+                        self.resetCursorTrail();
                     }
                 }
+            } else if (suppress_trail) {
+                // A cursor that left the viewport has no valid trail origin.
+                uniforms.current_cursor = @splat(0);
             }
+
+            // Rebase even if the glyph didn't change (e.g. rubber banding).
+            if (suppress_trail) self.resetCursorTrail();
 
             // Completion of a finite effect is recorded after frame submission.
             // Updating uniforms alone must never consume its final redraw.
@@ -5199,6 +5239,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             try texture.replaceRegion(0, 0, atlas.size, atlas.size, atlas.data);
         }
     };
+}
+
+test "cursor shader bypass during scroll and between moves" {
+    const expect = std.testing.expect;
+    try expect(cursorEffectNeedsPass(.none, true, false));
+    try expect(cursorEffectNeedsPass(.none, false, false));
+    try expect(!cursorEffectNeedsPass(.trail, true, true));
+    try expect(!cursorEffectNeedsPass(.overlay, true, false));
+    try expect(!cursorEffectNeedsPass(.trail, false, false));
+    try expect(cursorEffectNeedsPass(.trail, false, true));
+    try expect(cursorEffectNeedsPass(.overlay, false, false));
 }
 
 test "custom shader animation activity policy" {

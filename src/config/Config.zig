@@ -293,6 +293,9 @@ language: ?[:0]const u8 = null,
 ///
 /// Common axes are: `wght` (weight), `slnt` (slant), `ital` (italic), `opsz`
 /// (optical size), `wdth` (width), `GRAD` (gradient), etc.
+///
+/// ROOTSHELL: with no `font-family` set, these apply to the built-in font.
+/// The built-in bold faces default to `wght=700` when no bold variation is set.
 @"font-variation": RepeatableFontVariation = .{},
 @"font-variation-bold": RepeatableFontVariation = .{},
 @"font-variation-italic": RepeatableFontVariation = .{},

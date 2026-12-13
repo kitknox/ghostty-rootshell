@@ -544,6 +544,15 @@ pub const Face = struct {
             .y = -rect.origin.y,
         }}, ctx);
 
+        // iOS CoreText ignores the smoothing hint on our alpha-only bitmap.
+        // Adjust only antialiased edges once, on a glyph cache miss. Full and
+        // empty pixels, glyph metrics, color emoji and sprite cells are untouched.
+        if (comptime builtin.target.os.tag == .ios) {
+            if (opts.thicken and !color.color and !sbix) {
+                for (buf) |*pixel| pixel.* = thickenCoverage(pixel.*, opts.thicken_strength);
+            }
+        }
+
         // Write our rasterized glyph to the atlas.
         const region = try atlas.reserve(alloc, px_width, px_height);
         atlas.set(region, buf);
@@ -995,6 +1004,32 @@ test {
             face.glyphIndex(i).?,
             .{ .grid_metrics = font.Metrics.calc(face.getMetrics()) },
         );
+    }
+}
+
+// A monotone coverage curve x + k*x*(1-x), with k in [0, 0.75].
+// For a half-covered pixel, full strength changes 50% coverage to about 69%.
+fn thickenCoverage(coverage: u8, strength: u8) u8 {
+    const a: u32 = coverage;
+    const scale = 4 * 255 * 255;
+    const extra = (3 * @as(u32, strength) * a * (255 - a) + scale / 2) / scale;
+    return @intCast(a + extra);
+}
+
+test "text contrast mobile glyph coverage" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u8, 176), thickenCoverage(128, 255));
+    for (0..256) |i| {
+        const x: u8 = @intCast(i);
+        try testing.expectEqual(x, thickenCoverage(x, 0));
+        try testing.expectEqual(@as(u8, 0), thickenCoverage(0, x));
+        try testing.expectEqual(@as(u8, 255), thickenCoverage(255, x));
+        for (1..256) |j| {
+            const k: u8 = @intCast(j);
+            const y = thickenCoverage(x, k);
+            try testing.expect(y >= thickenCoverage(x, k - 1));
+            if (x > 0) try testing.expect(y >= thickenCoverage(x - 1, k));
+        }
     }
 }
 

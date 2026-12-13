@@ -341,7 +341,7 @@ language: ?[:0]const u8 = null,
 @"clipboard-codepoint-map": RepeatableClipboardCodepointMap = .{},
 
 /// Draw fonts with a thicker stroke, if supported.
-/// This is currently only supported on macOS.
+/// Uses CoreText smoothing on macOS and adjusts grayscale glyph coverage on iOS.
 @"font-thicken": bool = false,
 
 /// Strength of thickening when `font-thicken` is enabled.
@@ -351,7 +351,7 @@ language: ?[:0]const u8 = null,
 ///
 /// Has no effect when `font-thicken` is set to `false`.
 ///
-/// This is currently only supported on macOS.
+/// Supported on macOS and iOS. On iOS, zero leaves the glyph mask unchanged.
 @"font-thicken-strength": u8 = 255,
 
 /// Locations to break font shaping into multiple runs.
@@ -784,6 +784,11 @@ foreground: Color = .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
 ///
 /// This value does not apply to Emoji or images.
 @"minimum-contrast": f64 = 1,
+
+/// ROOTSHELL: improve text contrast against each cell background while
+/// retaining hue. Targets 4.5:1 or a higher configured minimum-contrast.
+/// Does not recolor terminal graphics or explicitly colored decorations.
+@"improve-text-contrast": bool = false,
 
 /// Color palette for the 256 color form that many terminal applications use.
 /// The syntax of this configuration is `N=COLOR` where `N` is 0 to 255 (for

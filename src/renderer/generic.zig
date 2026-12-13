@@ -16,6 +16,7 @@ const link = @import("link.zig");
 const redactpkg = @import("redact.zig");
 const perfpkg = @import("perf.zig");
 const damagepkg = @import("damage.zig");
+const contrast = @import("contrast.zig");
 const cellpkg = @import("cell.zig");
 const noMinContrast = cellpkg.noMinContrast;
 const constraintWidth = cellpkg.constraintWidth;
@@ -258,6 +259,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// but we keep this around so that we don't reallocate. Each set of
         /// cells goes into a separate shader.
         cells: cellpkg.Contents,
+        contrast_cache: contrast.Cache = .{},
 
         /// Set to true after rebuildCells is called. This can be used
         /// to determine if any possible changes have been made to the
@@ -780,6 +782,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             bold_color: ?terminal.Style.BoldColor,
             faint_opacity: u8,
             min_contrast: f32,
+            improve_text_contrast: bool,
             padding_color: configpkg.WindowPaddingColor,
             custom_shaders: configpkg.RepeatablePath,
             bg_image: ?configpkg.Path,
@@ -848,6 +851,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .faint_opacity = @intFromFloat(@ceil(config.@"faint-opacity" * 255)),
 
                     .min_contrast = @floatCast(config.@"minimum-contrast"),
+                    .improve_text_contrast = config.@"improve-text-contrast",
                     .padding_color = config.@"window-padding-color",
 
                     .selection_background = config.@"selection-background",
@@ -932,6 +936,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             var result: Self = .{
                 .alloc = alloc,
                 .config = options.config,
+                .contrast_cache = .{ .target = @max(4.5, options.config.min_contrast) },
                 .surface_mailbox = options.surface_mailbox,
                 .grid_metrics = font_critical.metrics,
                 .size = options.size,
@@ -955,7 +960,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .grid_padding = undefined,
                     .screen_size = undefined,
                     .padding_extend = .{},
-                    .min_contrast = options.config.min_contrast,
+                    .min_contrast = if (options.config.improve_text_contrast) 1 else options.config.min_contrast,
                     .cursor_pos = .{ std.math.maxInt(u16), std.math.maxInt(u16) },
                     // Defined from the start: frames are compared by value.
                     .cursor_color = @splat(0),
@@ -3439,8 +3444,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.font_shaper_cache.deinit(self.alloc);
             self.font_shaper_cache = font_shaper_cache;
 
-            // Set our new minimum contrast
-            self.uniforms.min_contrast = config.min_contrast;
+            // The row builder replaces the binary shader fallback when enabled.
+            self.uniforms.min_contrast = if (config.improve_text_contrast) 1 else config.min_contrast;
+            self.contrast_cache = .{ .target = @max(4.5, config.min_contrast) };
 
             // Set our new color space and blending
             self.uniforms.bools.use_display_p3 = config.colorspace == .@"display-p3";
@@ -3458,7 +3464,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (comptime @hasDecl(GraphicsAPI, "setHDRBoost")) {
                 if (self.api.hdr_boost) {
                     self.uniforms.bools.use_linear_blending = true;
-                    self.uniforms.bools.use_linear_correction = true;
+                    self.uniforms.bools.use_linear_correction = config.blending != .linear;
                 }
             }
 
@@ -3582,12 +3588,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.api.setHDRBoost(want);
 
                 // The extended-linear float target has no hardware sRGB
-                // write-encode, so while boosted we emit linear light
-                // (linear-corrected keeps text weight ~native). When not boosted,
-                // restore the user's configured blending exactly.
+                // write-encode. Keep raw linear blending when requested and
+                // use weight correction for Native and Linear Corrected.
+                // Restore the exact SDR mode when the boost ends.
                 if (want) {
                     self.uniforms.bools.use_linear_blending = true;
-                    self.uniforms.bools.use_linear_correction = true;
+                    self.uniforms.bools.use_linear_correction = self.config.blending != .linear;
                 } else {
                     self.uniforms.bools.use_linear_blending = self.config.blending.isLinear();
                     self.uniforms.bools.use_linear_correction = self.config.blending == .@"linear-corrected";
@@ -4684,7 +4690,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         bg_style,
                 };
 
-                const fg = fg: {
+                var fg = fg: {
                     // Our happy-path non-selection background color
                     // is our style or our configured defaults.
                     const final_bg = bg_style orelse state.colors.background;
@@ -4720,10 +4726,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
 
                 // Foreground alpha for this cell.
-                const alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                const original_alpha: u8 = if (style.flags.faint) self.config.faint_opacity else 255;
+                var alpha = original_alpha;
 
                 // Set the cell's background color.
-                {
+                const cell_bg_alpha = blk: {
                     const rgb = bg orelse state.colors.background;
 
                     // Determine our background alpha. If we have transparency configured
@@ -4758,7 +4765,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     self.cells.bgCell(y, x).* = .{
                         rgb.r, rgb.g, rgb.b, bg_alpha,
                     };
-                }
+                    break :blk bg_alpha;
+                };
 
                 // If the invisible flag is set on this cell then we
                 // don't need to render any foreground elements, so
@@ -4789,15 +4797,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :underline style.flags.underline;
                 };
 
+                // Resolve after selection, inversion and concealment. Keep
+                // decoration colors in sync, except for explicit SGR 58 ink.
+                if (self.config.improve_text_contrast and contrast.eligible(cell.codepoint())) {
+                    const space: contrast.Space = .{
+                        // The shader flag also means "skip conversion" on
+                        // an sRGB target. Use the source primaries here.
+                        .p3 = self.config.colorspace == .@"display-p3",
+                        .linear_blend = self.uniforms.bools.use_linear_blending,
+                    };
+                    const effective_bg = space.composite(.{
+                        .rgb = bg orelse state.colors.background,
+                        .alpha = cell_bg_alpha,
+                    }, state.colors.background);
+                    const ink = self.contrast_cache.resolve(.{ .rgb = fg, .alpha = alpha }, effective_bg, space);
+                    fg = ink.rgb;
+                    alpha = ink.alpha;
+                }
+
                 // We draw underlines first so that they layer underneath text.
                 // This improves readability when a colored underline is used
                 // which intersects parts of the text (descenders).
+                const underline_color = if (underline != .none) style.underlineColor(&state.colors.palette) else null;
                 if (underline != .none) self.addUnderline(
                     @intCast(x),
                     @intCast(y),
                     underline,
-                    style.underlineColor(&state.colors.palette) orelse fg,
-                    alpha,
+                    underline_color orelse fg,
+                    if (underline_color != null) original_alpha else alpha,
                 ) catch |err| {
                     log.warn(
                         "error adding underline to cell, will be invalid x={} y={}, err={}",
@@ -5307,4 +5334,8 @@ test "cursor shader tail survives focus loss until final submission" {
     try expect(!cursorAnimationPendingAfterFrame(false, 0.2, 0, true));
     try expect(!customShaderAnimationActive(true, false, false, .true, true));
     try expect(!cursorAnimationPendingAfterFrame(true, null, 0, true));
+}
+
+test {
+    _ = contrast;
 }

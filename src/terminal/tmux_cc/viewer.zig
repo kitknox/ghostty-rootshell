@@ -889,6 +889,11 @@ pub const Viewer = struct {
         terminal: Terminal,
         stream: TerminalStream,
 
+        /// Cmd+K moved the primary grid's rows without moving them on the
+        /// server. Keep its live (and saved) cursor with those rows until
+        /// we replay the primary grid. Protected by the renderer mutex.
+        primary_locally_cleared: bool = false,
+
         /// Cell pixel size reported by the child surface's renderer (its font
         /// cell metrics), forwarded through `Tmux.updateViewerPaneCell` on every
         /// child resize. Zero until a child has attached and reported. Used to
@@ -4318,9 +4323,8 @@ pub const Viewer = struct {
                             PANE_LOCK_CAPTURE_BUDGET_NS,
                         )) |rm| {
                             defer pane.unlockRenderer(rm);
-                            const t: *Terminal = &pane.terminal;
-                            applyCapturedVisible(t, .primary, pane.captured_visible_primary) catch {};
-                            applyCapturedVisible(t, .alternate, pane.captured_visible_alternate) catch {};
+                            applyCapturedVisible(pane, .primary, pane.captured_visible_primary) catch {};
+                            applyCapturedVisible(pane, .alternate, pane.captured_visible_alternate) catch {};
                             applied = true;
                         }
                         self.freeStashedVisibles(pane);
@@ -4935,12 +4939,12 @@ pub const Viewer = struct {
             if (data.alternate_on) {
                 // normal-screen visible = the `-a` capture -> .primary;
                 // alt-screen app = the no-`-a` capture -> .alternate.
-                try applyCapturedVisible(t, .primary, pane.captured_visible_alternate);
-                try applyCapturedVisible(t, .alternate, pane.captured_visible_primary);
+                try applyCapturedVisible(pane, .primary, pane.captured_visible_alternate);
+                try applyCapturedVisible(pane, .alternate, pane.captured_visible_primary);
             } else {
                 // No alternate screen: the no-`-a` capture is the normal
                 // screen's visible -> .primary.
-                try applyCapturedVisible(t, .primary, pane.captured_visible_primary);
+                try applyCapturedVisible(pane, .primary, pane.captured_visible_primary);
             }
             self.freeStashedVisibles(pane);
         }
@@ -4974,6 +4978,7 @@ pub const Viewer = struct {
         // Set cursor position on the appropriate screen (tmux uses 0-based)
         if (t.screens.get(screen_key)) |screen| {
             cursor: {
+                if (screen_key == .primary and pane.primary_locally_cleared) break :cursor;
                 const cursor_x = std.math.cast(
                     size.CellCountInt,
                     data.cursor_x,
@@ -5018,6 +5023,7 @@ pub const Viewer = struct {
         {
             const saved_screen_key: ScreenSet.Key = if (data.alternate_on) .primary else .alternate;
             if (t.screens.get(saved_screen_key)) |saved_screen| cursor: {
+                if (saved_screen_key == .primary and pane.primary_locally_cleared) break :cursor;
                 const alt_x = std.math.cast(
                     size.CellCountInt,
                     data.alternate_saved_x,
@@ -5277,6 +5283,7 @@ pub const Viewer = struct {
         // which the replay below would otherwise push into scrollback as
         // duplicated lines. Clearing is a no-op for the normal flow (fresh
         // terminal). ROOTSHELL-TMUX (id=viewer-pane-bounded-lock)
+        if (screen_key == .primary) pane.primary_locally_cleared = false;
         t.eraseDisplay(.scrollback, false);
         t.eraseDisplay(.complete, false);
         t.setCursorPos(1, 1);
@@ -5361,12 +5368,14 @@ pub const Viewer = struct {
     /// before the visible application was deferred to `receivedPaneState` (so the
     /// correct final screen could be chosen from `alternate_on`).
     fn applyCapturedVisible(
-        t: *Terminal,
+        pane: *Pane,
         key: ScreenSet.Key,
         content: ?[]const u8,
     ) !void {
         const bytes = content orelse return;
+        const t = &pane.terminal;
         _ = try t.switchScreen(key);
+        if (key == .primary) pane.primary_locally_cleared = false;
         prepareCaptureReplay(t);
         t.eraseDisplay(.complete, false);
         t.setCursorPos(1, 1);
@@ -7877,6 +7886,58 @@ fn firstCommandAction(actions: []const Viewer.Action) ?[]const u8 {
         if (action == .command) return action.command;
     }
     return null;
+}
+
+test "pane_state keeps input beside an unmarked prompt after local clear" {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    const pane = viewer.panes.get(0).?;
+    const t = &pane.terminal;
+    try viewer.receivedPaneState(
+        \\%0;0;0;1;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expectEqual(.primary, t.screens.active_key);
+    for (0..43) |_| try t.printString("old\n");
+    try t.printString("$ ");
+    try testing.expect(!t.cursorIsAtPrompt());
+    try testing.expectEqual(43, t.screens.active.cursor.y);
+
+    // The unmarked-prompt path in Termio.clearScreen.
+    t.eraseDisplay(.scrollback, false);
+    t.screens.active.eraseActive(t.screens.active.cursor.y - 1);
+    pane.primary_locally_cleared = true;
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+
+    // Adding a pane refreshes all cursor positions, but only captures the new grid.
+    try viewer.receivedPaneState(
+        \\%0;2;43;1;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try t.printString("x");
+    const visible = try t.plainString(testing.allocator);
+    defer testing.allocator.free(visible);
+    try testing.expectEqualStrings("$ x", visible);
+
+    // A state-only reply while an alternate-screen app is running must
+    // update that app's cursor without overwriting the saved primary cursor.
+    pane.stream.nextSlice("\x1b[?1049h");
+    try viewer.receivedPaneState(
+        \\%0;4;8;1;;0;1;3;43;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expectEqual(8, t.screens.active.cursor.y);
+    pane.stream.nextSlice("\x1b[?1049l");
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try testing.expectEqual(3, t.screens.active.cursor.x);
+
+    // The reported cursor is deliberately not at the end of the replay.
+    try viewer.receivedPaneVisible(.primary, 0, "first\nsecond");
+    try viewer.receivedPaneState(
+        \\%0;3;0;1;;0;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;;0;0;43;8,16
+    , null);
+    try testing.expect(!pane.primary_locally_cleared);
+    try testing.expectEqual(0, t.screens.active.cursor.y);
+    try testing.expectEqual(3, t.screens.active.cursor.x);
 }
 
 test "pane_state leaves focus_event unchanged when pane_private_modes is empty" {

@@ -736,24 +736,33 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
 
+        // Tmux renders the viewer's pane, not the relay's internal terminal.
+        // On ordinary surfaces these are the same terminal.
+        const t = self.renderer_state.terminal;
+
         // If we're on the alternate screen, we do not clear. Since this is an
         // emulator-level screen clear, this messes up the running programs
         // knowledge of where the cursor is and causes rendering issues. So,
         // for alt screen, we do nothing.
-        if (self.terminal.screens.active_key == .alternate) return;
+        if (t.screens.active_key == .alternate) return;
 
         // Clear our selection
-        self.terminal.screens.active.clearSelection();
+        t.screens.active.clearSelection();
 
         // If we're not at a prompt, we just delete above the cursor.
-        if (!self.terminal.cursorIsAtPrompt()) {
+        if (!t.cursorIsAtPrompt()) {
             // Clear our scrollback
-            if (history) self.terminal.eraseDisplay(.scrollback, false);
+            if (history) t.eraseDisplay(.scrollback, false);
 
-            if (self.terminal.screens.active.cursor.y > 0) {
-                self.terminal.screens.active.eraseActive(
-                    self.terminal.screens.active.cursor.y - 1,
+            if (t.screens.active.cursor.y > 0) {
+                t.screens.active.eraseActive(
+                    t.screens.active.cursor.y - 1,
                 );
+                if (self.backend == .tmux) {
+                    if (self.backend.tmux.viewer_pane) |pane| {
+                        pane.primary_locally_cleared = true;
+                    }
+                }
             }
 
             // Clear all Kitty graphics state for this screen. This copies
@@ -762,10 +771,10 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
             // graphics that are placed above the cursor or if it deletes
             // all of them. We delete all of them for now but if this behavior
             // isn't fully correct we should fix this later.
-            self.terminal.screens.active.kitty_images.delete(
-                self.terminal.io(),
-                self.terminal.screens.active.alloc,
-                &self.terminal,
+            t.screens.active.kitty_images.delete(
+                t.io(),
+                t.screens.active.alloc,
+                t,
                 .{ .all = true },
             );
 
@@ -779,12 +788,31 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         // rather than erasing it (see Terminal.eraseDisplay), so the
         // scrollback must be erased after the screen. Erasing it first
         // would leave the screen behind in the scrollback.
-        self.terminal.eraseDisplay(.complete, false);
-        if (history) self.terminal.eraseDisplay(.scrollback, false);
+        t.eraseDisplay(.complete, false);
+        if (history) t.eraseDisplay(.scrollback, false);
     }
 
     // If we reached here it means we're at a prompt, so we send a form-feed.
     try self.queueWrite(td, &[_]u8{0x0C}, false);
+}
+
+test "clearScreen preserves the current line on an ordinary terminal" {
+    const testing = std.testing;
+    var mutex: std.Io.Mutex = .init;
+    var state: renderer.State = undefined;
+    var io: Termio = undefined;
+    io.backend = .{ .pipe = undefined };
+    io.terminal = try terminalpkg.Terminal.init(testing.io, testing.allocator, .{ .cols = 20, .rows = 3 });
+    defer io.terminal.deinit(testing.allocator);
+    state.mutex = &mutex;
+    state.terminal = &io.terminal;
+    io.renderer_state = &state;
+    var td: ThreadData = undefined;
+    try io.terminal.printString("previous\ncurrent");
+    try io.clearScreen(&td, true);
+    const visible = try io.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(visible);
+    try testing.expectEqualStrings("current", visible);
 }
 
 /// Scroll the viewport

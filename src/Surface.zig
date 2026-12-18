@@ -6896,7 +6896,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             {
                 self.renderer_state.mutex.lockUncancelable(global.io());
                 defer self.renderer_state.mutex.unlock(global.io());
-                if (self.io.terminal.screens.active_key == .alternate) return false;
+                if (self.uiTerminalLocked().screens.active_key == .alternate) return false;
             }
 
             self.queueIo(.{

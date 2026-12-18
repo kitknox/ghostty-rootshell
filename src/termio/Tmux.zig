@@ -916,6 +916,58 @@ test "resize tracks screen_size alongside grid_size" {
     try testing.expectEqualStrings("resize-pane -t %1 -x 132 -y 43\n", writer.lastCommand().?);
 }
 
+test "clearScreen targets the displayed tmux pane and only redraws at a prompt" {
+    const alloc = testing.allocator;
+    var writer = TestControlWriter.init(alloc);
+    defer writer.deinit();
+    var pane = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 3 });
+    defer pane.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    var state: renderer.State = undefined;
+    state.mutex = &mutex;
+    state.terminal = &pane;
+    var io: termio.Termio = undefined;
+    io.alloc = alloc;
+    io.renderer_state = &state;
+    io.terminal = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 3 });
+    defer io.terminal.deinit(alloc);
+    io.backend = .{ .tmux = Tmux.init(.{
+        .pane_id = 2,
+        .window_id = 0,
+        .control_writer = writer.controlWriter(),
+        .viewer_terminal = &pane,
+    }) };
+    var td = testThreadData();
+
+    try io.terminal.printString("relay\nuntouched");
+    try pane.printString("history\none\ntwo\ncurrent");
+    try io.clearScreen(&td, true);
+    const visible = try pane.plainString(alloc);
+    defer alloc.free(visible);
+    try testing.expectEqualStrings("current", visible);
+    try testing.expectEqual(pane.rows, pane.screens.active.pages.total_rows);
+    const relay = try io.terminal.plainString(alloc);
+    defer alloc.free(relay);
+    try testing.expectEqualStrings("relay\nuntouched", relay);
+
+    _ = try pane.switchScreen(.alternate);
+    try pane.printString("full\nscreen");
+    try io.clearScreen(&td, true);
+    const alternate = try pane.plainString(alloc);
+    defer alloc.free(alternate);
+    try testing.expectEqualStrings("full\nscreen", alternate);
+    try testing.expectEqual(0, writer.commands.items.len);
+
+    _ = try pane.switchScreen(.primary);
+    pane.screens.active.cursor.semantic_content = .input;
+    try io.clearScreen(&td, true);
+    const cleared = try pane.plainString(alloc);
+    defer alloc.free(cleared);
+    try testing.expectEqualStrings("", cleared);
+    try testing.expectEqual(1, writer.commands.items.len);
+    try testing.expectEqualStrings("send-keys -H -t %2 0C\n", writer.lastCommand().?);
+}
+
 test "queueWrite formats send-keys with hex encoding" {
     const alloc = testing.allocator;
     var writer = TestControlWriter.init(alloc);

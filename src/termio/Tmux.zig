@@ -920,12 +920,15 @@ test "clearScreen targets the displayed tmux pane and only redraws at a prompt" 
     const alloc = testing.allocator;
     var writer = TestControlWriter.init(alloc);
     defer writer.deinit();
-    var pane = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 3 });
+    var viewer_pane: terminal.tmux.Viewer.Pane = undefined;
+    viewer_pane.primary_locally_cleared = false;
+    const pane = &viewer_pane.terminal;
+    pane.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 3 });
     defer pane.deinit(alloc);
     var mutex: std.Io.Mutex = .init;
     var state: renderer.State = undefined;
     state.mutex = &mutex;
-    state.terminal = &pane;
+    state.terminal = pane;
     var io: termio.Termio = undefined;
     io.alloc = alloc;
     io.renderer_state = &state;
@@ -935,13 +938,18 @@ test "clearScreen targets the displayed tmux pane and only redraws at a prompt" 
         .pane_id = 2,
         .window_id = 0,
         .control_writer = writer.controlWriter(),
-        .viewer_terminal = &pane,
+        .viewer_terminal = pane,
+        .viewer_pane = &viewer_pane,
     }) };
     var td = testThreadData();
 
     try io.terminal.printString("relay\nuntouched");
+    // With no rows to remove, a clear must not inhibit cursor updates.
+    try io.clearScreen(&td, true);
+    try testing.expect(!viewer_pane.primary_locally_cleared);
     try pane.printString("history\none\ntwo\ncurrent");
     try io.clearScreen(&td, true);
+    try testing.expect(viewer_pane.primary_locally_cleared);
     const visible = try pane.plainString(alloc);
     defer alloc.free(visible);
     try testing.expectEqualStrings("current", visible);
@@ -950,6 +958,7 @@ test "clearScreen targets the displayed tmux pane and only redraws at a prompt" 
     defer alloc.free(relay);
     try testing.expectEqualStrings("relay\nuntouched", relay);
 
+    viewer_pane.primary_locally_cleared = false;
     _ = try pane.switchScreen(.alternate);
     try pane.printString("full\nscreen");
     try io.clearScreen(&td, true);
@@ -964,6 +973,7 @@ test "clearScreen targets the displayed tmux pane and only redraws at a prompt" 
     const cleared = try pane.plainString(alloc);
     defer alloc.free(cleared);
     try testing.expectEqualStrings("", cleared);
+    try testing.expect(!viewer_pane.primary_locally_cleared);
     try testing.expectEqual(1, writer.commands.items.len);
     try testing.expectEqualStrings("send-keys -H -t %2 0C\n", writer.lastCommand().?);
 }

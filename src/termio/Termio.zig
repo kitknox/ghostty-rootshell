@@ -758,6 +758,11 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
                 t.screens.active.eraseActive(
                     t.screens.active.cursor.y - 1,
                 );
+                if (self.backend == .tmux) {
+                    if (self.backend.tmux.viewer_pane) |pane| {
+                        pane.primary_locally_cleared = true;
+                    }
+                }
             }
 
             // Clear all Kitty graphics state for this screen. This copies
@@ -796,6 +801,7 @@ test "clearScreen preserves the current line on an ordinary terminal" {
     var mutex: std.Io.Mutex = .init;
     var state: renderer.State = undefined;
     var io: Termio = undefined;
+    io.backend = .{ .pipe = undefined };
     io.terminal = try terminalpkg.Terminal.init(testing.io, testing.allocator, .{ .cols = 20, .rows = 3 });
     defer io.terminal.deinit(testing.allocator);
     state.mutex = &mutex;

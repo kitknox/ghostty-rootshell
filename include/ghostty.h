@@ -1628,7 +1628,8 @@ typedef enum {
   GHOSTTY_PREDICTION_OFF = 0,
   // Server receipt assumed after the measured echo round trip.
   GHOSTTY_PREDICTION_DEADLINE = 1,
-  // Server receipt reported via ghostty_surface_prediction_ack.
+  // Server receipt reported via ghostty_surface_prediction_ack, and the
+  // arrival of what followed via ghostty_surface_prediction_echoed.
   GHOSTTY_PREDICTION_ACKED = 2,
 } ghostty_prediction_mode_e;
 GHOSTTY_API void ghostty_surface_set_prediction(ghostty_surface_t, ghostty_prediction_mode_e);
@@ -1639,6 +1640,10 @@ GHOSTTY_API void ghostty_surface_prediction_input(ghostty_surface_t, const char*
 // (CLOCK_UPTIME_RAW nanoseconds). rtt_ns is the receipt's round trip, or 0; it
 // seeds the estimate until an echo is measured.
 GHOSTTY_API void ghostty_surface_prediction_ack(ghostty_surface_t, uint64_t, uint64_t);
+// The output that followed all input sent at or before sent_before_ns has
+// arrived. Acked mode needs this after every receipt: until then a key with no
+// echo counts as late, not refused.
+GHOSTTY_API void ghostty_surface_prediction_echoed(ghostty_surface_t, uint64_t);
 // Call right before sending typed input (either path). Returns whether to
 // request a server receipt for its write; the next noted input is judged by
 // that decision. False on fast links, where timing judges predictions.

@@ -26,11 +26,18 @@
 //! mode the app reports server receipt through `ack`; in `.deadline` mode
 //! receipt is assumed after the smoothed echo round trip plus slack.
 //!
-//! No echo is not a mismatch for a prediction already on screen while the
-//! screen is exactly as it was when it last agreed with the predictions:
-//! nothing has arrived, so nothing was refused. Taking the text back then,
-//! only for a late echo to bring it again, shows as a jump. Such a
-//! prediction waits out `stall_hold_ns`; any change on screen ends the wait.
+//! Receipt alone doesn't say the echo is here: on a lossy link it can trail
+//! the receipt by seconds. In `.acked` mode the app also reports, through
+//! `echoArrived`, when the output that followed the input has arrived; until then
+//! a cell nothing was written to is not a mismatch, whatever else on screen
+//! changes.
+//!
+//! No echo is not a mismatch either while the screen is exactly as it was
+//! when it last agreed with the predictions: nothing has arrived, so nothing
+//! was refused. Taking the text back then, only for a late echo to bring it
+//! again, shows as a jump, and what is typed next starts from the wrong
+//! cursor. Such a prediction waits out `stall_hold_ns`; any change on screen
+//! ends the wait.
 //!
 //! Display is adaptive: nothing is drawn until the measured echo round trip
 //! is slow, or an echo stalls. Very slow links underline predictions.
@@ -80,9 +87,14 @@ const glitch_threshold_ns = 250 * ms;
 /// A prediction pending this long also underlines them.
 const glitch_flag_threshold_ns = 5000 * ms;
 /// With the screen unchanged since it last agreed with the predictions, one
-/// on screen is kept this long for a stalled echo before the missing echo
-/// counts against it.
-const stall_hold_ns = 2000 * ms;
+/// is kept this long for a stalled echo before the missing echo counts
+/// against it. Well past `deadline_max_ns`, or a slow link gets no hold, and
+/// long enough to outlast a few lost packets at a round trip of a second.
+const stall_hold_ns = 10_000 * ms;
+/// Word of a key's receipt, or after that of its echo, never came: give up on
+/// it this long after the key, or the receipt. Far past an ordinary stall, so
+/// it only ends the wait for word that got lost.
+const word_hold_ns = 60_000 * ms;
 /// Quick confirmations needed to clear the glitch trigger.
 const glitch_repair_count = 10;
 /// Minimum spacing between confirmations that count toward repair.
@@ -444,6 +456,10 @@ pub const Engine = struct {
     /// reached the server, as reported at `received_ns`.
     ack_sent_before_ns: u64 = 0,
     ack_received_ns: u64 = 0,
+    /// The output that followed input noted at or before `echoed_before_ns`
+    /// has arrived, as reported at `echoed_at_ns` (`echoArrived`).
+    echoed_before_ns: u64 = 0,
+    echoed_at_ns: u64 = 0,
 
     /// Show predictions above this round trip; hide again at or below the
     /// low mark.
@@ -495,7 +511,7 @@ pub const Engine = struct {
     unsettled: bool = false,
     /// Keys handled so far, numbering each cell's `order`.
     keys: u64 = 0,
-    /// Set by `cull` for its pass: predictions are on screen, one is past
+    /// Set by `cull` for its pass: predictions are shown, one is past
     /// its time, and the screen is still as `settled` saw it.
     quiet: bool = false,
 
@@ -505,6 +521,8 @@ pub const Engine = struct {
     /// meanwhile is predicted from a cursor that echo may move, and may
     /// match it by chance, so it never confirms anything.
     unmodeled: ?Sent = null,
+    /// When input the engine couldn't model was last noted, echoed or not.
+    last_unmodeled_ns: u64 = 0,
     /// The latest input noted.
     sent: ?Sent = null,
 
@@ -539,11 +557,18 @@ pub const Engine = struct {
 
     pub fn setMode(self: *Engine, mode: Mode) void {
         if (self.mode == mode) return;
+        const judging = self.mode != .off and mode != .off;
         self.mode = mode;
         self.receipts_wanted.store(self.wantsReceipts(), .monotonic);
-        self.parser = .{};
         self.ack_sent_before_ns = 0;
         self.ack_received_ns = 0;
+        self.echoed_before_ns = 0;
+        self.echoed_at_ns = 0;
+        // Only how input is judged changed, as when a link turns slow while
+        // the user types. What is pending carries on: without a receipt it
+        // is timed, until one covers it.
+        if (judging) return;
+        self.parser = .{};
         self.glitch_trigger = 0;
         self.ghost_len = 0;
         self.reset();
@@ -592,6 +617,18 @@ pub const Engine = struct {
         if (rtt_ns > 0 and self.rtt_seeded) {
             self.updateTriggers();
             self.receipts_wanted.store(self.wantsReceipts(), .monotonic);
+        }
+        return self.active();
+    }
+
+    /// The output that followed everything noted at or before `sent_before_ns`
+    /// has arrived. Returns whether anything is waiting to be judged. Goes
+    /// with `ack`: a cell still untouched waits for this.
+    pub fn echoArrived(self: *Engine, sent_before_ns: u64, now_ns: u64) bool {
+        if (self.mode != .acked) return false;
+        if (sent_before_ns > self.echoed_before_ns) {
+            self.echoed_before_ns = sent_before_ns;
+            self.echoed_at_ns = now_ns;
         }
         return self.active();
     }
@@ -1160,6 +1197,7 @@ pub const Engine = struct {
             self.high_water = null;
         }
         self.unmodeled = .{ .noted_ns = now_ns, .receipt = self.note_receipt };
+        self.last_unmodeled_ns = now_ns;
     }
 
     /// Whether input the engine couldn't model is still on its way.
@@ -1538,8 +1576,7 @@ pub const Engine = struct {
         }
 
         if (cell.unknown) return .correct_no_credit;
-        const held = self.quiet and cell.epoch <= self.confirmed_epoch and
-            now_ns < cell.noted_ns + stall_hold_ns;
+        const held = self.echoPending(cell, now_ns);
         if (sameText(cur, cell.replacement)) {
             if (!cell.origContains(cell.replacement)) {
                 return if (isBlank(cell.replacement)) .correct_no_credit else .correct;
@@ -1552,6 +1589,21 @@ pub const Engine = struct {
         // Nothing was written here, so the echo may only be late.
         if (held and !cell.orig_overflow and cell.origContains(cur)) return .pending;
         return .incorrect;
+    }
+
+    /// Whether the echo of a cell the server has had may still be on its way.
+    fn echoPending(self: *const Engine, cell: *const CellPrediction, now_ns: u64) bool {
+        if (self.covered(cell.noted_ns)) {
+            if (cell.noted_ns <= self.echoed_before_ns) {
+                return now_ns < self.echoed_at_ns + echo_slack_ns;
+            }
+            // Input after this key that may scroll or clear the line (Enter)
+            // leaves the cell blank with its echo long gone, so a screen that
+            // changed is taken at its word.
+            return now_ns < self.ack_received_ns + word_hold_ns and
+                (self.quiet or cell.noted_ns > self.last_unmodeled_ns);
+        }
+        return self.quiet and now_ns < cell.noted_ns + stall_hold_ns;
     }
 
     /// Whether the cursor typing left in `epoch` is still ahead of the real one.
@@ -1679,7 +1731,7 @@ pub const Engine = struct {
             else if (!receipt)
                 noted_ns + self.deadlineNs()
             else
-                null,
+                noted_ns + word_hold_ns,
             .deadline => noted_ns + self.deadlineNs(),
         };
     }
@@ -1848,6 +1900,11 @@ pub const Engine = struct {
         if (self.lateAckTime(noted_ns, receipt)) |at| considerAt(best, at, now_ns);
         // A held prediction is judged again when its hold runs out.
         considerAt(best, noted_ns + stall_hold_ns, now_ns);
+        if (noted_ns <= self.echoed_before_ns) {
+            considerAt(best, self.echoed_at_ns + echo_slack_ns, now_ns);
+        } else if (self.covered(noted_ns)) {
+            considerAt(best, self.ack_received_ns + word_hold_ns, now_ns);
+        }
 
         if (self.glitch_trigger < glitch_repair_count) {
             considerAt(best, noted_ns + glitch_threshold_ns, now_ns);
@@ -2982,14 +3039,14 @@ test "predict the floor does not outlive the model" {
     // A key that is never echoed.
     _ = r.note("a", 0);
     try testing.expect(r.e.floor != null);
-    _ = r.frame(3000 * ms);
+    _ = r.frame(stall_hold_ns);
     try testing.expect(r.e.floor == null);
 
     // A screen switch.
-    _ = r.note("b", 3001 * ms);
+    _ = r.note("b", stall_hold_ns + ms);
     try testing.expect(r.e.floor != null);
     r.s.nextSlice("\x1b[?1049h");
-    _ = r.frame(3002 * ms);
+    _ = r.frame(stall_hold_ns + 2 * ms);
     try testing.expect(r.e.floor == null);
 }
 
@@ -3585,6 +3642,212 @@ test "predict a drawn prediction never echoed is taken back when the hold runs o
     }
     try testing.expectEqual(t0 + stall_hold_ns, last);
     try testing.expect(r.frame(last).overlay == null);
+}
+
+test "predict a link with a one second round trip rides out a lost packet" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.e.setShowThreshold(ms);
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "a");
+    r.e.srtt_ns = 1000 * ms;
+    r.e.rttvar_ns = 300 * ms;
+
+    // Typing goes on for five seconds with nothing coming back.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    var now = t0 + 100 * ms;
+    while (now < t0 + 3000 * ms) : (now += 100 * ms) {
+        try testing.expectEqualStrings("   b", try r.row(0, now, &buf));
+    }
+    _ = r.note("c", now);
+    while (now < t0 + 5000 * ms) : (now += 100 * ms) {
+        try testing.expectEqualStrings("   bc", try r.row(0, now, &buf));
+    }
+
+    // The first echo gets through; the rest stays put.
+    r.s.nextSlice("b");
+    try testing.expectEqualStrings("    c", try r.row(0, now, &buf));
+    _ = r.note("d", now + ms);
+    try testing.expectEqualStrings("    cd", try r.row(0, now + 2 * ms, &buf));
+}
+
+test "predict typing hidden through a stall shows with its first echo" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+
+    r.s.nextSlice("$ ");
+    _ = r.note("a", 0);
+    _ = r.note("b", 200 * ms);
+    try testing.expectEqualStrings("", try r.row(0, 4000 * ms, &buf));
+    _ = r.note("c", 4001 * ms);
+    r.s.nextSlice("a");
+    try testing.expectEqualStrings("   bc", try r.row(0, 4100 * ms, &buf));
+}
+
+test "predict acked mode waits for the echo stream, not the receipt" {
+    var r: TestRig = undefined;
+    try r.init(.acked);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "a");
+
+    // The receipt is here and its echo isn't, while the rest of the screen
+    // keeps changing.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    _ = r.e.ack(t0, 300 * ms, t0 + 300 * ms);
+    r.s.nextSlice("\x1b7\x1b[3;1Hspin\x1b8");
+    try testing.expectEqualStrings("   b", try r.row(0, t0 + 400 * ms, &buf));
+    try testing.expectEqualStrings("   b", try r.row(0, t0 + 20_000 * ms, &buf));
+
+    // What followed the key arrived without it: refused.
+    const t1 = t0 + 20_001 * ms;
+    try testing.expect(r.e.echoArrived(t0, t1));
+    try testing.expectEqual(t1 + echo_slack_ns, r.frame(t1).next_deadline_ns.?);
+    try testing.expectEqualStrings("   b", try r.row(0, t1 + 49 * ms, &buf));
+    try testing.expectEqualStrings("", try r.row(0, t1 + 50 * ms, &buf));
+    try testing.expect(!r.e.active());
+}
+
+test "predict keeps typed text when a link turns slow or fast again" {
+    var r: TestRig = undefined;
+    try r.init(.deadline);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "a");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    try testing.expectEqualStrings("   b", try r.row(0, t0 + ms, &buf));
+
+    // Receipts take over; the first covers what was typed before them.
+    r.e.setMode(.acked);
+    _ = r.note("c", t0 + 100 * ms);
+    try testing.expectEqualStrings("   bc", try r.row(0, t0 + 200 * ms, &buf));
+    r.s.nextSlice("\x1b7\x1b[3;1Hspin\x1b8");
+    _ = r.e.ack(t0 + 100 * ms, 0, t0 + 300 * ms);
+    try testing.expectEqualStrings("   bc", try r.row(0, t0 + 8000 * ms, &buf));
+
+    // Timing takes over again: nothing has changed since, so it still holds.
+    r.s.nextSlice("bc");
+    try testing.expectEqualStrings("", try r.row(0, t0 + 8001 * ms, &buf));
+    _ = r.note("d", t0 + 8002 * ms);
+    r.e.setMode(.deadline);
+    try testing.expectEqualStrings("     d", try r.row(0, t0 + 8003 * ms, &buf));
+    _ = r.note("e", t0 + 8100 * ms);
+    try testing.expectEqualStrings("     de", try r.row(0, t0 + 8101 * ms, &buf));
+
+    // Off still drops everything.
+    r.e.setMode(.off);
+    try testing.expect(!r.e.active());
+}
+
+test "predict acked mode gives up on a receipt that never comes" {
+    var r: TestRig = undefined;
+    try r.init(.acked);
+    defer r.deinit();
+    r.slowLink();
+    r.typeAfter("$ ", "a");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    var now = t0;
+    while (r.e.active()) {
+        const f = r.frame(now);
+        if (now < t0 + word_hold_ns) try testing.expect(f.overlay != null);
+        now = f.next_deadline_ns orelse break;
+    }
+    try testing.expect(!r.e.active());
+    try testing.expectEqual(t0 + word_hold_ns, now);
+}
+
+test "predict acked mode gives up on an echo it never hears about" {
+    var r: TestRig = undefined;
+    try r.init(.acked);
+    defer r.deinit();
+    r.slowLink();
+    r.typeAfter("$ ", "a");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    const t1 = t0 + 300 * ms;
+    _ = r.e.ack(t0, 300 * ms, t1);
+
+    // Only wake when the engine asks to: nothing else is coming.
+    var now = t1;
+    while (r.e.active()) {
+        const f = r.frame(now);
+        if (now < t1 + word_hold_ns) try testing.expect(f.overlay != null);
+        now = f.next_deadline_ns orelse break;
+    }
+    try testing.expect(!r.e.active());
+    try testing.expectEqual(t1 + word_hold_ns, now);
+}
+
+test "predict acked mode takes a receipt's word for text written over" {
+    var r: TestRig = undefined;
+    try r.init(.acked);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+    r.typeAfter("$ ", "a");
+
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    r.s.nextSlice("x");
+    _ = r.e.ack(t0, 300 * ms, t0 + 300 * ms);
+    try testing.expectEqualStrings("   b", try r.row(0, t0 + 349 * ms, &buf));
+    try testing.expectEqualStrings("", try r.row(0, t0 + 350 * ms, &buf));
+}
+
+test "predict acked mode drops a line that scrolled away on its receipt" {
+    var r: TestRig = undefined;
+    try r.init(.acked);
+    defer r.deinit();
+    r.slowLink();
+    var buf: [10]u8 = undefined;
+    r.typeAfter("\r\n\n$ ", "a");
+
+    // The echo, the output and the next prompt land together: the row the
+    // text was on now holds a prompt with blanks after it.
+    const t0: u64 = TestRig.settled_ns + ms;
+    _ = r.note("b", t0);
+    _ = r.note("\r", t0 + ms);
+    r.s.nextSlice("b\r\nout\r\n$ ");
+    _ = r.e.ack(t0 + ms, 300 * ms, t0 + 300 * ms);
+    try testing.expectEqualStrings("", try r.row(2, t0 + 351 * ms, &buf));
+}
+
+test "predict echo-off input held through a stall never draws" {
+    for ([_]Mode{ .deadline, .acked }) |mode| {
+        var r: TestRig = undefined;
+        try r.init(mode);
+        defer r.deinit();
+        r.slowLink();
+        r.e.setShowThreshold(ms);
+        var buf: [10]u8 = undefined;
+
+        // On the last row the answer scrolls up into the prompt's row and
+        // happens to put the first letter where the password began.
+        r.s.nextSlice("\r\n\npw: ");
+        _ = r.note("hunt", 0);
+        _ = r.note("\r", 10 * ms);
+        // The receipt leaves the server ahead of the program's answer.
+        _ = r.e.ack(10 * ms, 300 * ms, 1000 * ms);
+        try testing.expectEqualStrings("", try r.row(2, 6000 * ms, &buf));
+        r.s.nextSlice("\r\nyes hi");
+        var now: u64 = 6010 * ms;
+        while (now < 8000 * ms) : (now += 50 * ms) {
+            try testing.expectEqualStrings("", try r.row(2, now, &buf));
+        }
+    }
 }
 
 test "predict text written over a drawn prediction counts at the deadline" {

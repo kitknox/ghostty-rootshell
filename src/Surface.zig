@@ -3329,6 +3329,19 @@ pub fn predictionAck(self: *Surface, sent_before_ns: u64, rtt_ns: u64) void {
     }
 }
 
+/// The output that followed every input noted at or before `sent_before_ns`
+/// has arrived. Reported after the `predictionAck` covering the same input.
+pub fn predictionEchoed(self: *Surface, sent_before_ns: u64) void {
+    if (!self.prediction_enabled) return;
+    const engine = self.prediction orelse return;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (engine.echoArrived(sent_before_ns, predictionNow())) {
+        self.queueRender() catch {};
+    }
+}
+
 /// Called right before typed input is sent: decides whether its write
 /// should carry a server receipt request, and records that decision for the
 /// next noted input so the engine judges it the same way. Lock-free.

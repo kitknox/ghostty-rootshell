@@ -2625,7 +2625,7 @@ pub const CAPI = struct {
 
     /// Set the prediction mode: 0 off, 1 deadline (server receipt assumed
     /// after the measured echo round trip), 2 acked (receipt reported via
-    /// ghostty_surface_prediction_ack). Unknown values turn it off.
+    /// ghostty_surface_prediction_ack and _echoed). Unknown values turn it off.
     export fn ghostty_surface_set_prediction(surface: *Surface, mode: c_int) void {
         const m = std.enums.fromInt(renderer.predict.Mode, mode) orelse .off;
         surface.core_surface.setPredictionMode(m) catch |err| {
@@ -2653,6 +2653,18 @@ pub const CAPI = struct {
     ) void {
         surface.core_surface.predictionAck(sent_before_ns, rtt_ns);
     }
+
+    /// The output that followed all input sent at or before sent_before_ns
+    /// has arrived, so what it was going to change has changed. Acked mode
+    /// needs this after every receipt: until then a key with no echo counts
+    /// as late, not refused.
+    export fn ghostty_surface_prediction_echoed(
+        surface: *Surface,
+        sent_before_ns: u64,
+    ) void {
+        surface.core_surface.predictionEchoed(sent_before_ns);
+    }
+
     /// Call right before sending typed input (either path). Returns whether
     /// to request a server receipt for its write; the next noted input is
     /// judged by that decision. False on fast links, where timing judges.

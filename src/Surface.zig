@@ -2974,6 +2974,19 @@ fn clearSelection(self: *Surface) !void {
     };
 }
 
+/// ROOTSHELL (id=typed-selection-clear): typed bytes the app sends to the
+/// session itself skip keyCallback, so this does to the selection what
+/// keyCallback does. Never for paste or terminal replies.
+pub fn clearSelectionForTyping(self: *Surface, is_escape: bool) void {
+    if (!self.config.selection_clear_on_typing and !is_escape) return;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    self.clearSelection() catch |err| {
+        log.warn("failed to clear selection for typed input err={}", .{err});
+    };
+}
+
 /// Set a selection and, per `copy_on_select`, copy it to the clipboard.
 /// For committing selection gestures (mouse release, select-all binding).
 ///
@@ -6402,29 +6415,31 @@ pub fn beginSelectionHandleDrag(self: *Surface, dragging_start: bool) bool {
     return true;
 }
 
-/// Report whether each endpoint of the current selection currently falls within
-/// the viewport. This lets a touch UI show only the handle(s) for the visible
-/// endpoint(s) of a selection that spans more than one screen (the geometry from
-/// read_selection clamps off-screen endpoints to the viewport edge and so can't
-/// distinguish them on its own). Returns false if there is no active selection.
-pub fn selectionViewportVisibility(
-    self: *Surface,
-    start_visible: *bool,
-    end_visible: *bool,
-) bool {
+/// ROOTSHELL (id=selection-geometry): where a touch UI puts the handles of the
+/// current selection.
+pub const SelectionGeometry = struct {
+    /// The inclusive ends in viewport cells, or null for one above the
+    /// viewport. One below it keeps its row past the grid: how many of those
+    /// rows show depends on the drawable, which the embedder knows.
+    start: ?terminal.point.Coordinate,
+    end: ?terminal.point.Coordinate,
+};
+
+/// Null if there is no selection. Copies no text, unlike read_selection, so it
+/// suits every output change. Ordering and placing the ends still walks the
+/// page list.
+pub fn selectionGeometry(self: *Surface) ?SelectionGeometry {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
 
     const screen = self.uiTerminalLocked().screens.active;
-    const sel = screen.selection orelse return false;
-
-    // pointFromPin(.viewport, ...) returns null when the pin is outside the
-    // viewport (above or below) — exactly the case where read_selection clamps
-    // that endpoint to the viewport edge.
-    start_visible.* = screen.pages.pointFromPin(.viewport, sel.topLeft(screen)) != null;
-    end_visible.* = screen.pages.pointFromPin(.viewport, sel.bottomRight(screen)) != null;
-
-    return true;
+    const sel = screen.selection orelse return null;
+    const start = screen.pages.pointFromPin(.viewport, sel.topLeft(screen));
+    const end = screen.pages.pointFromPin(.viewport, sel.bottomRight(screen));
+    return .{
+        .start = if (start) |pt| pt.coord() else null,
+        .end = if (end) |pt| pt.coord() else null,
+    };
 }
 
 fn posToViewportLocked(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordinate {

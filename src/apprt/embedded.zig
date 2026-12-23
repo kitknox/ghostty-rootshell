@@ -2733,14 +2733,41 @@ pub const CAPI = struct {
         return surface.core_surface.beginSelectionHandleDrag(dragging_start);
     }
 
-    /// Report whether each endpoint of the current selection is within the
-    /// viewport, so a touch UI can show only the visible endpoint's handle.
-    export fn ghostty_surface_selection_viewport_visibility(
+    /// Clear the selection as a typed key does, for typed bytes the app sends
+    /// to the session itself.
+    export fn ghostty_surface_clear_selection_for_typing(surface: *Surface, is_escape: bool) void {
+        surface.core_surface.clearSelectionForTyping(is_escape);
+    }
+
+    // ghostty_selection_geometry_s
+    const SelectionGeometry = extern struct {
+        start_x: u32,
+        start_y: u32,
+        end_x: u32,
+        end_y: u32,
+        start_above: bool,
+        end_above: bool,
+    };
+
+    /// Where the current selection's ends sit, for a touch UI's handles. An end
+    /// above the viewport reports its first cell. Returns false if there is no
+    /// selection.
+    export fn ghostty_surface_selection_geometry(
         surface: *Surface,
-        start_visible: *bool,
-        end_visible: *bool,
+        result: *SelectionGeometry,
     ) bool {
-        return surface.core_surface.selectionViewportVisibility(start_visible, end_visible);
+        const geometry = surface.core_surface.selectionGeometry() orelse return false;
+        const start: terminal.point.Coordinate = geometry.start orelse .{};
+        const end: terminal.point.Coordinate = geometry.end orelse .{};
+        result.* = .{
+            .start_x = start.x,
+            .start_y = start.y,
+            .end_x = end.x,
+            .end_y = end.y,
+            .start_above = geometry.start == null,
+            .end_above = geometry.end == null,
+        };
+        return true;
     }
 
     /// Tell the surface that it needs to schedule a render
@@ -2766,6 +2793,15 @@ pub const CAPI = struct {
             .cell_width_px = surface.core_surface.size.cell.width,
             .cell_height_px = surface.core_surface.size.cell.height,
         };
+    }
+
+    /// Unscaled distance from the surface's top left to its first cell, a top
+    /// inset included. A smooth scroll offset moves the rows drawn, not this.
+    export fn ghostty_surface_grid_origin(surface: *Surface, x: *f64, y: *f64) void {
+        const core_surface = &surface.core_surface;
+        const scale = surface.getContentScale() catch apprt.ContentScale{ .x = 1, .y = 1 };
+        x.* = @as(f64, @floatFromInt(core_surface.size.padding.left)) / scale.x;
+        y.* = @as(f64, @floatFromInt(core_surface.size.padding.top)) / scale.y;
     }
 
     /// Returns the PID of the foreground process for the surface PTY.

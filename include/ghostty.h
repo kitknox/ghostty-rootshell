@@ -1471,7 +1471,24 @@ GHOSTTY_API void ghostty_surface_scroll_to_row_smooth(ghostty_surface_t, uintptr
 GHOSTTY_API void ghostty_surface_set_bottom_inset(ghostty_surface_t, double);
 GHOSTTY_API void ghostty_surface_set_top_inset(ghostty_surface_t, double);
 GHOSTTY_API bool ghostty_surface_selection_handle_drag_begin(ghostty_surface_t, bool);
-GHOSTTY_API bool ghostty_surface_selection_viewport_visibility(ghostty_surface_t, bool*, bool*);
+// ROOTSHELL (id=typed-selection-clear): clear the selection as a typed key
+// does, for typed bytes sent without ghostty_surface_key.
+GHOSTTY_API void ghostty_surface_clear_selection_for_typing(ghostty_surface_t, bool is_escape);
+// ROOTSHELL (id=selection-geometry): where the selection's inclusive ends sit,
+// in viewport cells, without reading its text. An end above the viewport
+// reports the first cell; one below keeps its row past the grid.
+typedef struct {
+  uint32_t start_x;
+  uint32_t start_y;
+  uint32_t end_x;
+  uint32_t end_y;
+  bool start_above;
+  bool end_above;
+} ghostty_selection_geometry_s;
+GHOSTTY_API bool ghostty_surface_selection_geometry(ghostty_surface_t, ghostty_selection_geometry_s*);
+// ROOTSHELL (id=grid-origin): points from the surface's top left to its first
+// cell, a top inset included and a smooth scroll offset not.
+GHOSTTY_API void ghostty_surface_grid_origin(ghostty_surface_t, double* x, double* y);
 GHOSTTY_API void ghostty_surface_set_content_scale(ghostty_surface_t, double, double);
 GHOSTTY_API void ghostty_surface_set_focus(ghostty_surface_t, bool);
 GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);

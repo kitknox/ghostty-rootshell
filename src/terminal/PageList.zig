@@ -1706,6 +1706,15 @@ const ReflowCursor = struct {
     /// page change goes through init() which resets this.
     style_cache: StyleCache,
 
+    /// A written cell keeps this link alive. IDs are page-local on
+    /// both sides: check the source page and let init() invalidate
+    /// the mapping on every destination page change, including growth.
+    link_cache: ?struct {
+        src_page: *const Page,
+        src_id: hyperlink.Id,
+        dst_id: hyperlink.Id,
+    } = null,
+
     /// Memoizes the capacity adjustment for new destination pages
     /// (see reflowRow). It only depends on the source page so this is
     /// keyed by the source page pointer, which reflow visits
@@ -1887,12 +1896,8 @@ const ReflowCursor = struct {
                 }
             }
 
-            // Fast path: bulk-copy a run of simple cells directly
-            // into the destination row. The vast majority of cells
-            // are narrow cells or complete wide pairs, have no
-            // managed memory (graphemes, hyperlinks), and share a
-            // single style in long runs, so this avoids the
-            // per-cell state machine below for most of the work.
+            // Bulk-copy a run of simple cells or a run sharing a
+            // hyperlink already mapped into this destination page.
             // Rows with tracked pins take the slow path so pin
             // remapping behaves identically.
             if (!row_has_pins) {
@@ -1901,7 +1906,10 @@ const ReflowCursor = struct {
                     @as(usize, self.page.size.cols) - self.x,
                 );
                 const window = cells[x..][0..max_run];
-                const run = bulkRunLength(window);
+                const run = if (window[0].hyperlink)
+                    self.linkedRunLength(window, src_page)
+                else
+                    bulkRunLength(window);
                 if (run > 0 and self.copyRun(window[0..run], src_page)) {
                     x += run;
                     continue;
@@ -2236,8 +2244,34 @@ const ReflowCursor = struct {
         return len;
     }
 
-    /// Copy a run of bulk-copyable cells (see bulkCopyable) sharing
-    /// one style into the destination row at the current position,
+    /// The first cell of a link goes through writeCell, which resolves
+    /// its destination ID and handles capacity changes. Only batch
+    /// subsequent narrow cells with that exact link and style. Adjacent
+    /// links can have identical text and style but different OSC 8 IDs.
+    fn linkedRunLength(
+        self: *const ReflowCursor,
+        cells: []const pagepkg.Cell,
+        src_page: *const Page,
+    ) usize {
+        const cache = self.link_cache orelse return 0;
+        if (cache.src_page != src_page) return 0;
+        const limit = @min(cells.len, self.page.hyperlinkCellsFree());
+        const first = cells[0];
+        if (first.content_tag != .codepoint or first.wide != .narrow) return 0;
+
+        const pattern = BulkRunMask.pattern(first);
+        for (cells[0..limit], 0..) |*cell, i| {
+            if (!BulkRunMask.eqlScalar(cell.*, pattern)) return i;
+            if (comptime build_options.kitty_graphics) {
+                if (cell.codepoint() == kitty.graphics.unicode.placeholder) return i;
+            }
+            if (src_page.lookupHyperlink(cell).? != cache.src_id) return i;
+        }
+        return limit;
+    }
+
+    /// Copy a plain or linked run sharing one style into the
+    /// destination row at the current position,
     /// then advance the cursor. The run must fit in the remaining
     /// columns of the destination row.
     ///
@@ -2314,6 +2348,9 @@ const ReflowCursor = struct {
             for (dst_cells) |*cell| cell.style_id = dst_style_id;
         }
         if (dst_style_id != stylepkg.default_id) self.page_row.styled = true;
+        if (src_cells[0].hyperlink) {
+            self.page.setHyperlinkRun(self.page_row, dst_cells, self.link_cache.?.dst_id);
+        }
 
         // Advance the cursor, matching what repeated cursorForward
         // calls after each cell write would have done.
@@ -2643,6 +2680,11 @@ const ReflowCursor = struct {
                 self.page.hyperlink_set.release(self.page.memory, dst_id);
                 self.page_cell.hyperlink = false;
                 break :hyperlink;
+            };
+            self.link_cache = .{
+                .src_page = src_page,
+                .src_id = src_id,
+                .dst_id = dst_id,
             };
         }
 
@@ -18250,6 +18292,74 @@ test "PageList resize reflow more cols no reflow preserves semantic prompt" {
         const page = s.pages.first.?.page();
         const rac = page.getRowAndCell(0, 1);
         try testing.expect(rac.row.semantic_prompt == .prompt);
+    }
+}
+
+test "PageList resize reflow adjacent hyperlink runs across pages" {
+    const testing = std.testing;
+    var s = try init(testing.allocator, .{ .cols = 64, .rows = 3, .max_size = 0 });
+    defer s.deinit();
+
+    // Split a wrapped line across pages. Both pages assign the same
+    // numeric ID to different links. Joining the line also fills the
+    // destination hyperlink map partway through the second run.
+    try s.split(.{ .node = s.pages.first.?, .y = 2, .x = 0 });
+    const labels = [_][]const u8{ "left", "right" };
+    const uri = "https://example.com";
+    for ([_]*Node{ s.pages.first.?, s.pages.last.? }, 0..) |node, i| {
+        const page = node.page();
+        const id = try page.insertHyperlink(.{ .id = .{ .explicit = labels[i] }, .uri = uri });
+        const row = page.getRow(1 - i);
+        row.wrap = i == 0;
+        row.wrap_continuation = i == 1;
+        row.markWritten();
+        const cells = page.getCells(row);
+        for (cells) |*cell| {
+            cell.* = .init('x');
+            cell.hyperlink = true;
+        }
+        page.setHyperlinkRun(row, cells, id);
+        page.hyperlink_set.release(page.memory, id);
+
+        // Within each link, change style and interrupt a run with
+        // a combining mark. The boundaries of the two links still
+        // have the same style.
+        const bold = try page.styles.add(page.memory, .{ .flags = .{ .bold = true } });
+        row.styled = true;
+        for (cells[8..24]) |*cell| cell.style_id = bold;
+        page.styles.useMultiple(page.memory, bold, 15);
+        try page.appendGrapheme(row, &cells[16], 0x301);
+    }
+
+    // On the second pass the adjacent runs share a source page and a
+    // style. Split them at a different column and join them again.
+    for ([_]u16{ 128, 37, 128 }) |cols| {
+        try s.resize(.{ .cols = cols, .reflow = true });
+        var it = s.rowIterator(.right_down, .{ .screen = .{} }, null);
+        var count: usize = 0;
+        while (it.next()) |pin_| {
+            const page = pin_.node.page();
+            const row = pin_.rowAndCell().row;
+            for (page.getCells(row)) |*cell| {
+                if (cell.codepoint() == 0) {
+                    try testing.expect(!cell.hyperlink);
+                    continue;
+                }
+                try testing.expect(row.hyperlink and cell.hyperlink);
+                const id = page.lookupHyperlink(cell).?;
+                const link = page.hyperlink_set.get(page.memory, id);
+                const x = count % 64;
+                try testing.expectEqual(x >= 8 and x < 24, cell.hasStyling());
+                if (cell.hasStyling()) try testing.expect(page.styles.get(page.memory, cell.style_id).flags.bold);
+                try testing.expectEqual(x == 16, cell.hasGrapheme());
+                if (cell.hasGrapheme()) try testing.expectEqualSlices(u21, &.{0x301}, page.lookupGrapheme(cell).?);
+                try testing.expectEqualStrings(labels[count / 64], link.id.explicit.slice(page.memory));
+                try testing.expectEqualStrings(uri, link.uri.slice(page.memory));
+                try testing.expectEqual(64, page.hyperlink_set.refCount(page.memory, id));
+                count += 1;
+            }
+        }
+        try testing.expectEqual(128, count);
     }
 }
 

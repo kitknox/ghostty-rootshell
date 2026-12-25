@@ -30,6 +30,20 @@ pub const Handler = struct {
     /// 7-bit ST ourselves.
     pending_esc: bool = false,
 
+    /// Bytes of `tmux_preamble` matched (and held back) while tmux control
+    /// mode is already hooked. ROOTSHELL-TMUX (id=dcs-tmux-new-client)
+    preamble_len: usize = 0,
+
+    /// A whole `tmux_preamble` arrived while hooked: a new `tmux -CC` client
+    /// took over the stream and the old one is gone without an `%exit`.
+    /// Take-and-clear, see `tmuxTakeNewClient`. ROOTSHELL-TMUX
+    /// (id=dcs-tmux-new-client)
+    new_client: bool = false,
+
+    /// What a `tmux -CC` client prints first. It can't occur inside the
+    /// protocol: `%output` escapes ESC, and captures only contain SGR and OSC.
+    const tmux_preamble = "\x1bP1000p";
+
     pub fn deinit(self: *Handler) void {
         self.discard();
     }
@@ -40,6 +54,8 @@ pub const Handler = struct {
         // Initialize our state to ignore in case of error
         self.state = .ignore;
         self.pending_esc = false;
+        self.preamble_len = 0;
+        self.new_client = false;
 
         // Try to parse the hook.
         const hk_ = self.tryHook(alloc, dcs) catch |err| {
@@ -141,6 +157,28 @@ pub const Handler = struct {
     /// Put a byte into the DCS handler. This will return a command
     /// if a command needs to be executed.
     pub fn put(self: *Handler, byte: u8) ?Command {
+        // ROOTSHELL-TMUX (id=dcs-tmux-new-client)
+        if (comptime build_options.tmux_control_mode) {
+            if (self.preamble_len > 0) {
+                if (byte == tmux_preamble[self.preamble_len]) {
+                    self.preamble_len += 1;
+                    if (self.preamble_len == tmux_preamble.len) {
+                        self.tmuxRealign();
+                        self.new_client = true;
+                    }
+                    return null;
+                }
+                // Not a preamble after all: release the held bytes as content.
+                const held = tmux_preamble[0..self.preamble_len];
+                self.preamble_len = 0;
+                for (held) |b| if (self.forwardPut(b)) |cmd| return cmd;
+            } else if (self.pending_esc and byte == tmux_preamble[1] and self.state == .tmux) {
+                self.pending_esc = false;
+                self.preamble_len = 2;
+                return null;
+            }
+        }
+
         // CAN (0x18) / SUB (0x1A): ECMA-48 abort of a control string. The fork's
         // parse table forwards them as .put (so a raw byte inside a tmux payload
         // can't cut control mode short), so we honor the abort here instead. For
@@ -261,7 +299,7 @@ pub const Handler = struct {
     /// ROOTSHELL-TMUX (id=control-bulk-put)
     pub fn putSlice(self: *Handler, bytes: []const u8) usize {
         if (comptime !build_options.tmux_control_mode) return 0;
-        if (bytes.len == 0 or self.pending_esc) return 0;
+        if (bytes.len == 0 or self.pending_esc or self.preamble_len > 0) return 0;
         switch (self.state) {
             // Eligibility BEFORE scanning, else an idle byte costs a scan for a
             // guaranteed 0.
@@ -366,6 +404,22 @@ pub const Handler = struct {
         }
     }
 
+    /// Drop whatever the old stream left half-parsed and wait, tolerantly, for
+    /// the next notification. ROOTSHELL-TMUX (id=dcs-tmux-new-client)
+    pub fn tmuxRealign(self: *Handler) void {
+        self.pending_esc = false;
+        self.preamble_len = 0;
+        self.beginTmuxResync();
+        _ = self.tmuxTakeRecoverRequest();
+    }
+
+    /// Take-and-clear `new_client`. ROOTSHELL-TMUX (id=dcs-tmux-new-client)
+    pub fn tmuxTakeNewClient(self: *Handler) bool {
+        const v = self.new_client;
+        self.new_client = false;
+        return v;
+    }
+
     /// Take-and-clear the control parser's recovery-request edge (see
     /// `control.Parser.recover_pending`). The stream handler calls this after
     /// feeding each byte; a true result means a framing desync / mid-stream data
@@ -415,6 +469,7 @@ pub const Handler = struct {
         // transfer memory ownership. If state needs cleanup, the switch
         // prong below should handle it.
         self.pending_esc = false;
+        self.preamble_len = 0;
         defer self.state = .inactive;
 
         return switch (self.state) {
@@ -1119,6 +1174,64 @@ test "tmux: stray ESC \\ in idle without %exit does not unhook" {
     var cmd = h.unhook().?;
     defer cmd.deinit();
     try testing.expect(cmd.tmux == .exit);
+}
+
+test "tmux: a second preamble while hooked reports a new client" {
+    if (comptime !build_options.tmux_control_mode) return error.SkipZigTest;
+
+    // ROOTSHELL-TMUX (id=dcs-tmux-new-client): wherever the old client's
+    // stream was cut off, the next client must be noticed.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    for ([_][]const u8{
+        "",
+        "%output %0 cut o",
+        "%begin 1 2 1\nhalf a block\n",
+        "\x1b",
+        "\x1bP10",
+        "motd: welcome\r\n",
+    }) |cut| {
+        var h: Handler = .{};
+        defer h.deinit();
+        var enter = h.hook(alloc, .{ .params = &.{1000}, .final = 'p' }).?;
+        defer enter.deinit();
+
+        for (cut) |b| try testing.expect(h.put(b) == null);
+        _ = h.tmuxTakeRecoverRequest();
+        try testing.expect(!h.tmuxTakeNewClient());
+
+        for ("\x1bP1000p") |b| try testing.expect(h.put(b) == null);
+        try testing.expect(h.state == .tmux);
+        try testing.expect(h.tmuxTakeNewClient());
+        try testing.expect(!h.tmuxTakeNewClient());
+        // Its own bytes are not stray ones.
+        try testing.expect(!h.tmuxTakeRecoverRequest());
+
+        // The new client's first notification parses.
+        for ("%sessions-changed") |b| try testing.expect(h.put(b) == null);
+        var cmd = h.put('\n').?;
+        defer cmd.deinit();
+        try testing.expect(cmd.tmux == .sessions_changed);
+    }
+}
+
+test "tmux: a partial preamble inside a block stays content" {
+    if (comptime !build_options.tmux_control_mode) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var h: Handler = .{};
+    defer h.deinit();
+    var enter = h.hook(testing.allocator, .{ .params = &.{1000}, .final = 'p' }).?;
+    defer enter.deinit();
+
+    for ("%begin 1 2 1\na\x1bP10\x1b[0mb\n%end 1 2 1") |b| {
+        try testing.expect(h.put(b) == null);
+    }
+    var cmd = h.put('\n').?;
+    defer cmd.deinit();
+    try testing.expectEqualStrings("a\x1bP10\x1b[0mb", cmd.tmux.block_end.content);
+    try testing.expect(!h.tmuxTakeNewClient());
 }
 
 test "pending_esc is cleared on hook" {

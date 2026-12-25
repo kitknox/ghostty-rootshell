@@ -123,6 +123,9 @@ pub const TmuxReconcilePayload = struct {
     /// Ordered list of reconcile operations.
     ops: []const TmuxReconcileOp,
 
+    /// See `TmuxTopologySnapshot`. ROOTSHELL-TMUX (id=snapshot-client-generation)
+    client_generation: u32 = 0,
+
     pub fn deinit(self: *TmuxReconcilePayload) void {
         // Drop the payload holds taken in planTmuxReconcile BEFORE freeing the
         // arena that owns the ops. The focus/title payload builders carry no

@@ -95,12 +95,8 @@ pub const Message = union(enum) {
     /// on the IO thread so it can be routed through the viewer's command queue
     /// instead of written straight to tmux, keeping the command/response FIFO
     /// aligned (a stray untracked block otherwise blanks a pane on attach).
-    /// `data` is owned and freed after handling. See
-    /// `StreamHandler.tmuxQueuePaneCommand`.
-    tmux_pane_command: struct { // ROOTSHELL-TMUX (id=termio-msg-pane-command)
-        alloc: Allocator,
-        data: []const u8,
-    },
+    /// Freed after handling. See `StreamHandler.tmuxQueuePaneCommand`.
+    tmux_pane_command: *TmuxWrite, // ROOTSHELL-TMUX (id=termio-msg-pane-command)
 
     /// An app-issued tmux query command (with trailing newline) whose response
     /// must be delivered back to the app, correlated by `tag` (see the
@@ -119,12 +115,9 @@ pub const Message = union(enum) {
     /// `tmux -CC` pty (no command-queue gating, so keystroke latency is
     /// unchanged), so its `%begin/%end` ack is matched/swallowed in order
     /// instead of being mis-attributed to an in-flight tracked command (which
-    /// would desync the response FIFO). `data` is owned and freed after
-    /// handling. See `StreamHandler.recordTmuxUntrackedSend`.
-    tmux_send_keys: struct { // ROOTSHELL-TMUX (id=termio-msg-send-keys)
-        alloc: Allocator,
-        data: []const u8,
-    },
+    /// would desync the response FIFO). Freed after handling. See
+    /// `StreamHandler.recordTmuxUntrackedSend`.
+    tmux_send_keys: *TmuxWrite, // ROOTSHELL-TMUX (id=termio-msg-send-keys)
 
     /// A tracked tmux command (already formatted, with trailing newline) emitted
     /// by the viewer. Recorded as a `.tracked` marker and written to the pty.
@@ -135,9 +128,15 @@ pub const Message = union(enum) {
     /// (see Thread id=thread-tmux-write-record-atomic for the record-before-
     /// write rationale). `data` is owned and freed after handling. See
     /// `StreamHandler.recordTmuxTrackedSend`.
-    tmux_track_command: struct { // ROOTSHELL-TMUX (id=termio-msg-track-command)
-        alloc: Allocator,
-        data: []const u8,
+    tmux_track_command: *TmuxWrite, // ROOTSHELL-TMUX (id=termio-msg-track-command)
+
+    /// To a child pane: its windows are another client's now. In order with its
+    /// input, which is why this is not simply stored. ROOTSHELL-TMUX
+    /// (id=termio-msg-adopt-client)
+    tmux_adopt_client: struct { // ROOTSHELL-TMUX (id=termio-msg-adopt-client)
+        /// `SurfaceRelayWriter.client_generation`, which outlives the IO thread.
+        target: *u32,
+        generation: u32,
     },
 
     /// Detach the tmux control-mode client for this surface's viewer. Handled on
@@ -199,6 +198,16 @@ pub const Message = union(enum) {
     /// unless a viewer exists AND is resyncing. See `Thread` `.tmux_reprobe`.
     /// ROOTSHELL-TMUX (id=termio-msg-reprobe)
     tmux_reprobe: void, // ROOTSHELL-TMUX (id=termio-msg-reprobe)
+
+    /// The transport under a live gateway dropped; wait for the next `tmux -CC`
+    /// client. See `StreamHandler.tmuxLinkLost`. ROOTSHELL-TMUX
+    /// (id=termio-msg-link-lost)
+    tmux_link_lost: void, // ROOTSHELL-TMUX (id=termio-msg-link-lost)
+
+    /// Like `tmux_force_exit`, but only if no client announced itself since the
+    /// link was lost; decided under the lock. ROOTSHELL-TMUX
+    /// (id=termio-msg-end-without-client)
+    tmux_end_without_client: void, // ROOTSHELL-TMUX (id=termio-msg-end-without-client)
 
     /// Forcibly exit tmux control mode LOCALLY on a live gateway, equivalent to a
     /// `%exit`: tear down the viewer, emit an empty-topology snapshot (so the app
@@ -279,20 +288,55 @@ pub const Message = union(enum) {
                 v.alloc.destroy(v.ptr);
             },
             .write_alloc => |v| v.alloc.free(v.data),
-            .tmux_pane_command => |v| v.alloc.free(v.data),
+            .tmux_pane_command => |v| v.destroy(),
             // ROOTSHELL-TMUX (id=termio-msg-query-command)
             .tmux_query_command => |v| {
                 v.alloc.free(v.data);
                 v.alloc.destroy(v);
             },
-            .tmux_send_keys => |v| v.alloc.free(v.data), // ROOTSHELL-TMUX (id=termio-msg-send-keys)
-            .tmux_track_command => |v| v.alloc.free(v.data), // ROOTSHELL-TMUX (id=termio-msg-track-command)
+            .tmux_send_keys => |v| v.destroy(), // ROOTSHELL-TMUX (id=termio-msg-send-keys)
+            .tmux_track_command => |v| v.destroy(), // ROOTSHELL-TMUX (id=termio-msg-track-command)
             .kitty_clipboard_grant_read,
             .kitty_clipboard_grant_write,
             => |v| v.alloc.free(v.pw),
             else => {},
         }
     }
+
+    /// Bytes for one particular tmux client. Queued before a reconnect they
+    /// would reach another client, or a shell, so the drain compares
+    /// `generation`. ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    pub const TmuxWrite = struct {
+        alloc: Allocator,
+        data: []const u8,
+        generation: u32,
+        /// Whether the viewer waits for its reply, which then takes a sent-FIFO
+        /// entry (the resync probe has none).
+        tracked: bool,
+
+        pub fn create(
+            alloc: Allocator,
+            data: []const u8,
+            generation: u32,
+            tracked: bool,
+        ) Allocator.Error!*TmuxWrite {
+            const self = try alloc.create(TmuxWrite);
+            errdefer alloc.destroy(self);
+            self.* = .{
+                .alloc = alloc,
+                .data = try alloc.dupe(u8, data),
+                .generation = generation,
+                .tracked = tracked,
+            };
+            return self;
+        }
+
+        pub fn destroy(self: *TmuxWrite) void {
+            const alloc = self.alloc;
+            alloc.free(self.data);
+            alloc.destroy(self);
+        }
+    };
 
     /// The types of size reports that we support.
     pub const SizeReport = terminal.size_report.Style;
@@ -303,6 +347,8 @@ pub const Message = union(enum) {
         alloc: Allocator,
         data: []const u8,
         tag: u32,
+        /// As in `TmuxWrite`.
+        generation: u32,
     };
 };
 

@@ -188,7 +188,12 @@ pub const Message = union(enum) {
     /// This preserves the SPSC invariant: the parent's IO thread remains
     /// the single consumer of its termio mailbox. The child never writes
     /// directly to the parent's mailbox.
-    tmux_write_command: WriteReq, // ROOTSHELL-TMUX (id=apprt-msg-write)
+    ///
+    /// `generation` names the tmux client whose windows the pane belongs to.
+    tmux_write_command: struct { // ROOTSHELL-TMUX (id=apprt-msg-write)
+        generation: u32,
+        req: WriteReq,
+    },
 
     /// The active pane changed in tmux (`%window-pane-changed`
     /// notification). The parent surface's stream handler constructs
@@ -236,7 +241,7 @@ pub const Message = union(enum) {
             .program_status => |v| v.destroy(),
             .tmux_topology_changed => |v| v.deinit(),
             .tmux_command_response => |v| v.deinit(),
-            .tmux_write_command => |v| v.deinit(),
+            .tmux_write_command => |v| v.req.deinit(),
             else => {},
         }
     }
@@ -441,6 +446,11 @@ pub const SurfaceRelayWriter = struct {
     app: App.Mailbox,
     alloc: Allocator,
 
+    /// The tmux client this pane was last shown for. Changed on the child's IO
+    /// thread by `tmux_adopt_client`, so input queued before that keeps the old
+    /// one. ROOTSHELL-TMUX (id=termio-msg-adopt-client)
+    client_generation: u32,
+
     pub fn controlWriter(self: *SurfaceRelayWriter) ControlWriter {
         return .{
             .context = @ptrCast(self),
@@ -463,7 +473,10 @@ pub const SurfaceRelayWriter = struct {
         // any mutex that could deadlock with the app thread.
         _ = self.app.push(.{ .surface_message = .{
             .surface_id = self.parent_id,
-            .message = .{ .tmux_write_command = req },
+            .message = .{ .tmux_write_command = .{
+                .generation = self.client_generation,
+                .req = req,
+            } },
         } }, .{ .forever = {} });
     }
 };

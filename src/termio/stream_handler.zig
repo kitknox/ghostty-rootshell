@@ -55,7 +55,7 @@ pub const TmuxDebugSnapshot = extern struct {
     abi_version: u32,
 
     // --- liveness / state (booleans are 0/1) ---
-    /// 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct.
+    /// 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct, 5 awaiting a client.
     viewer_state: u8,
     /// 0 inactive(unhooked), 1 idle, 2 notification, 3 block, 4 broken.
     parser_state: u8,
@@ -406,6 +406,17 @@ pub const StreamHandler = struct {
     tmux_post_exit_drain: if (tmux_enabled) ?terminal.tmux.ExitDrain else void =
         if (tmux_enabled) null else {},
 
+    /// What the new connection printed while no tmux client had announced
+    /// itself. If none ever does, it is a shell's banner and prompt, painted
+    /// once control mode ends. Bounded: an overflow keeps the newest output.
+    /// ROOTSHELL-TMUX (id=streamhandler-shell-output)
+    tmux_shell_output: std.ArrayList(u8) = .empty,
+
+    /// Changes whenever another tmux client, or none, is on the other end, and
+    /// again once a new one listed its windows, so nothing meant for the ids of
+    /// the old ones gets through. ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    tmux_client_generation: u32 = 0,
+
     /// This is set to true when we've seen a title escape sequence. We use
     /// this to determine if we need to default the window title.
     seen_title: bool = false,
@@ -414,12 +425,14 @@ pub const StreamHandler = struct {
 
     /// True if we have tmux control mode built in.
     pub const tmux_enabled = terminal.options.tmux_control_mode;
+    const tmux_shell_output_max = 256 * 1024;
 
     pub fn deinit(self: *StreamHandler) void {
         self.apc.deinit();
         self.dcs.deinit();
         self.kittyClipboardWriteAbort();
         self.kitty_clipboard_grants.deinit(self.alloc);
+        self.tmux_shell_output.deinit(self.alloc);
         if (comptime tmux_enabled) tmux: { // ROOTSHELL-TMUX (id=streamhandler-deinit-viewer): tear down viewer on handler deinit
             const viewer = self.tmux_viewer orelse break :tmux;
             viewer.deinit();
@@ -638,7 +651,7 @@ pub const StreamHandler = struct {
             .clipboard_write => |v| v.req.deinit(),
             .pwd_change => |req| req.deinit(),
             .program_status => |status| status.destroy(),
-            .tmux_write_command => |req| req.deinit(),
+            .tmux_write_command => |v| v.req.deinit(),
             // Whatever else owns memory (Kitty clipboard requests).
             else => msg.deinit(),
         }
@@ -800,6 +813,7 @@ pub const StreamHandler = struct {
         self.alloc.destroy(viewer);
         self.tmux_viewer = null;
         self.tmux_active_flag.store(false, .monotonic); // ROOTSHELL-TMUX (id=streamhandler-tmux-active-flag)
+        self.tmux_shell_output.clearAndFree(self.alloc); // ROOTSHELL-TMUX (id=streamhandler-shell-output)
     }
 
     inline fn messageWriter(self: *StreamHandler, msg: termio.Message) void {
@@ -1300,7 +1314,12 @@ pub const StreamHandler = struct {
     /// point, not here). `cmd` is copied. ROOTSHELL-TMUX
     /// (id=streamhandler-write-tracked-command)
     fn writeTrackedTmuxCommand(self: *StreamHandler, cmd: []const u8) bool {
-        const copy = self.alloc.dupe(u8, cmd) catch {
+        const write: *termio.Message.TmuxWrite = termio.Message.TmuxWrite.create(
+            self.alloc,
+            cmd,
+            self.tmux_client_generation,
+            true,
+        ) catch {
             log.warn("failed to dupe tracked tmux command", .{});
             return false;
         };
@@ -1308,10 +1327,31 @@ pub const StreamHandler = struct {
         // so the caller rolls back command_in_flight — otherwise the viewer
         // waits forever for a %begin/%end that can never come.
         // ROOTSHELL-TMUX (id=streamhandler-unlocked-io)
-        return self.messageWriterChecked(.{ .tmux_track_command = .{
-            .alloc = self.alloc,
-            .data = copy,
-        } });
+        return self.messageWriterChecked(.{ .tmux_track_command = write });
+    }
+
+    /// A resync probe, bound to the current client like any other command.
+    /// ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    fn tmuxProbeMessage(self: *StreamHandler, probe: []const u8) Allocator.Error!termio.Message {
+        return .{ .tmux_track_command = try .create(
+            self.alloc,
+            probe,
+            self.tmux_client_generation,
+            false,
+        ) };
+    }
+
+    /// Called on the IO thread right before a write: false when the client it
+    /// was meant for is gone. ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+    pub fn tmuxBeginWrite(self: *StreamHandler, write: *const termio.Message.TmuxWrite) bool {
+        if (comptime !tmux_enabled) return false;
+        if (self.tmux_viewer == null or !self.tmuxIsCurrentClient(write.generation)) return false;
+        if (write.tracked) self.recordTmuxTrackedSend();
+        return true;
+    }
+
+    fn tmuxIsCurrentClient(self: *const StreamHandler, generation: u32) bool {
+        return generation == self.tmux_client_generation;
     }
 
     /// Record (on the IO thread, at the drain/write point) that a tracked tmux
@@ -1476,7 +1516,7 @@ pub const StreamHandler = struct {
         if (self.tmux_viewer) |viewer| {
             const vcode: u8 = switch (viewer.state) {
                 .startup => 1,
-                .resync => 2,
+                .resync => if (viewer.awaiting_client) 5 else 2,
                 .command_queue => 3,
                 .defunct => 4,
             };
@@ -1541,7 +1581,8 @@ pub const StreamHandler = struct {
 
             if (m.viewer_created_ms.load(.monotonic) == 0)
                 m.viewer_created_ms.store(now, .monotonic);
-            if (viewer.isResyncing()) {
+            // Waiting for a client is not a resync that got stuck.
+            if (viewer.isResyncing() and !viewer.awaiting_client) {
                 if (m.resync_started_ms.load(.monotonic) == 0)
                     m.resync_started_ms.store(now, .monotonic);
             } else {
@@ -1701,11 +1742,11 @@ pub const StreamHandler = struct {
     pub fn tmuxResumeResendProbe(self: *StreamHandler) void {
         if (comptime !tmux_enabled) return;
         const viewer = self.tmux_viewer orelse return;
-        if (!viewer.isResyncing()) return;
+        // Without a client the probe would be typed into a login shell.
+        if (!viewer.isResyncing() or viewer.awaiting_client) return;
         var probe_buf: ResyncProbeBuf = undefined;
         var nonce: ProbeNonce = undefined;
-        const queued = self.messageWriterChecked(termio.Message.writeReq(
-            self.alloc,
+        const queued = self.messageWriterChecked(self.tmuxProbeMessage(
             buildResyncProbe(&probe_buf, &nonce),
         ) catch return);
         // Count the probe ONLY if it was actually queued. On the unlocked-IO path
@@ -1747,8 +1788,7 @@ pub const StreamHandler = struct {
         log.warn("tmux control desync/data-loss detected; forcing live re-resync", .{});
         var probe_buf: ResyncProbeBuf = undefined;
         var nonce: ProbeNonce = undefined;
-        const probe_msg = termio.Message.writeReq(
-            self.alloc,
+        const probe_msg = self.tmuxProbeMessage(
             buildResyncProbe(&probe_buf, &nonce),
         ) catch |err| {
             log.warn("failed to allocate tmux resync probe message: {}; forcing control-mode exit", .{err});
@@ -1811,8 +1851,7 @@ pub const StreamHandler = struct {
         log.warn("tmux output discard detected; forcing full surface reset + recapture", .{});
         var probe_buf: ResyncProbeBuf = undefined;
         var nonce: ProbeNonce = undefined;
-        const probe_msg = termio.Message.writeReq(
-            self.alloc,
+        const probe_msg = self.tmuxProbeMessage(
             buildResyncProbe(&probe_buf, &nonce),
         ) catch |err| {
             log.warn("failed to allocate tmux reset probe message: {}; forcing control-mode exit", .{err});
@@ -1845,6 +1884,65 @@ pub const StreamHandler = struct {
         }
     }
 
+    /// The transport under this gateway dropped. Its `tmux -CC` client is gone,
+    /// so forget the conversation and wait for the next client's preamble
+    /// without writing anything. ROOTSHELL-TMUX (id=streamhandler-new-client)
+    pub fn tmuxLinkLost(self: *StreamHandler) void {
+        if (comptime !tmux_enabled) return;
+        const viewer = self.tmux_viewer orelse return;
+        self.failPendingTmuxQueries(viewer);
+        self.tmux_client_generation +%= 1;
+        viewer.restartForNewClient(true);
+        self.dcs.tmuxRealign();
+        self.tmux_shell_output.clearRetainingCapacity();
+        self.refreshTmuxDebug();
+    }
+
+    /// A new `tmux -CC` client printed its preamble into the hooked stream. It
+    /// is reading by now, so probe it and rebuild. ROOTSHELL-TMUX
+    /// (id=streamhandler-new-client)
+    fn tmuxNewClient(self: *StreamHandler) void {
+        const viewer = self.tmux_viewer orelse return;
+        log.info("new tmux client on a live gateway; rebuilding", .{});
+        self.failPendingTmuxQueries(viewer);
+        self.tmux_client_generation +%= 1;
+        viewer.restartForNewClient(false);
+        self.tmux_shell_output.clearAndFree(self.alloc);
+        self.tmuxResumeResendProbe();
+        self.refreshTmuxDebug();
+    }
+
+    /// ROOTSHELL-TMUX (id=streamhandler-shell-output)
+    fn tmuxHoldShellOutput(self: *StreamHandler, bytes: []const u8) void {
+        const viewer = self.tmux_viewer orelse return;
+        if (!viewer.awaiting_client) return;
+        const held = &self.tmux_shell_output;
+        if (held.items.len + bytes.len > tmux_shell_output_max) held.clearRetainingCapacity();
+        held.appendSlice(self.alloc, bytes) catch {};
+    }
+
+    /// The caller owns the result. ROOTSHELL-TMUX (id=streamhandler-shell-output)
+    pub fn tmuxTakeShellOutput(self: *StreamHandler) std.ArrayList(u8) {
+        defer self.tmux_shell_output = .empty;
+        return self.tmux_shell_output;
+    }
+
+    /// ROOTSHELL-TMUX (id=streamhandler-new-client)
+    pub fn tmuxAwaitingClient(self: *const StreamHandler) bool {
+        if (comptime !tmux_enabled) return false;
+        const viewer = self.tmux_viewer orelse return false;
+        return viewer.awaiting_client;
+    }
+
+    /// Whether pane input still has its reader: not once control mode ended (a
+    /// shell is reading), nor before a new client listed its windows, nor for
+    /// input from before that. ROOTSHELL-TMUX (id=streamhandler-new-client)
+    pub fn tmuxAcceptsInput(self: *const StreamHandler, write: *const termio.Message.TmuxWrite) bool {
+        if (comptime !tmux_enabled) return false;
+        const viewer = self.tmux_viewer orelse return false;
+        return !viewer.input_suspended and self.tmuxIsCurrentClient(write.generation);
+    }
+
     /// After feeding control-mode bytes, consume the parser's recover edge and
     /// drive a live re-resync if it was raised (a stray byte, a run of mismatched
     /// block terminators, or a runaway block — all signatures of mid-stream data
@@ -1852,6 +1950,8 @@ pub const StreamHandler = struct {
     /// ROOTSHELL-TMUX (id=streamhandler-force-resync)
     inline fn tmuxMaybeRecover(self: *StreamHandler) void {
         if (comptime !tmux_enabled) return;
+        // ROOTSHELL-TMUX (id=streamhandler-new-client)
+        if (self.dcs.tmuxTakeNewClient()) return self.tmuxNewClient();
         // Detach beats recover: the echo is positive proof the remote is a
         // plain shell, so a re-resync would only type another command into it.
         // ROOTSHELL-TMUX (id=streamhandler-detach-echo)
@@ -1933,7 +2033,7 @@ pub const StreamHandler = struct {
     pub fn tmuxDetach(self: *StreamHandler) void { // ROOTSHELL-TMUX (id=streamhandler-detach)
         if (comptime !tmux_enabled) return;
         const viewer = self.tmux_viewer orelse return;
-        viewer.queueUserCommand("detach-client\n") catch |err| {
+        viewer.requestDetach() catch |err| {
             log.warn("failed to queue tmux detach err={}", .{err});
             return;
         };
@@ -1959,8 +2059,11 @@ pub const StreamHandler = struct {
         // attached, so the transport may deliver a swallowed control backlog
         // plus (after our best-effort detach-client) a real `%exit` + ST.
         // Discard up to that boundary instead of painting raw protocol bytes
-        // into the revealed shell. ROOTSHELL-TMUX (id=streamhandler-post-exit-drain)
-        self.tmux_post_exit_drain = terminal.tmux.ExitDrain.init(nowMs());
+        // into the revealed shell. Without a client there is no backlog, only
+        // the shell's own output. ROOTSHELL-TMUX (id=streamhandler-post-exit-drain)
+        if (!self.tmux_viewer.?.awaiting_client) {
+            self.tmux_post_exit_drain = terminal.tmux.ExitDrain.init(nowMs());
+        }
         // Emits the empty-topology snapshot (the app prunes via the reconcile
         // path) and frees the viewer + clears the active flag.
         self.tmuxTeardownViewer();
@@ -2030,22 +2133,25 @@ pub const StreamHandler = struct {
     /// (resize-pane / select-pane / select-window) through the viewer's command
     /// queue, so its %begin/%end response is tracked and consumed in order
     /// rather than injected as a stray block that desyncs the capture-pane FIFO.
-    /// `cmd` includes its trailing newline and is copied by the viewer.
-    pub fn tmuxQueuePaneCommand(self: *StreamHandler, cmd: []const u8) void { // ROOTSHELL-TMUX (id=streamhandler-pane-command)
+    /// Its data includes the trailing newline and is copied by the viewer.
+    pub fn tmuxQueuePaneCommand(self: *StreamHandler, write: *const termio.Message.TmuxWrite) void { // ROOTSHELL-TMUX (id=streamhandler-pane-command)
         if (comptime !tmux_enabled) return;
         const viewer = self.tmux_viewer orelse {
-            // No viewer (should not happen for a pane relay): write directly so
-            // the command still reaches tmux rather than being silently lost.
-            self.messageWriter(termio.Message.writeReq(self.alloc, cmd) catch return);
+            // Control mode ended before the app heard of it: a shell is
+            // reading now, and it must not be handed tmux commands.
+            log.debug("dropping tmux pane command without a viewer", .{});
             return;
         };
+        // While suspended the viewer only notes which window to recover first.
+        // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+        if (!viewer.input_suspended and !self.tmuxIsCurrentClient(write.generation)) return;
         // queueRelayedPaneCommand forwards select-pane/select-window verbatim,
         // but rewrites a `resize-pane` for a single-pane window into a
         // `refresh-client -C` (client size) — tmux won't reflow a sole pane via
         // resize-pane. This keeps the resize path in the core layer using the
         // pane's own (cell/font/inset-aware) grid, so the apprt never computes
         // tmux geometry.
-        viewer.queueRelayedPaneCommand(cmd) catch |err| {
+        viewer.queueRelayedPaneCommand(write.data) catch |err| {
             log.warn("failed to queue tmux pane command err={}", .{err});
             return;
         };
@@ -2062,13 +2168,18 @@ pub const StreamHandler = struct {
     /// response is posted immediately so the app-side continuation fails
     /// fast instead of waiting out its timeout. ROOTSHELL-TMUX
     /// (id=streamhandler-query-command)
-    pub fn tmuxQueueQueryCommand(self: *StreamHandler, cmd: []const u8, tag: u32) void {
+    pub fn tmuxQueueQueryCommand(self: *StreamHandler, query: *const termio.Message.TmuxQueryCommand) void {
         if (comptime !tmux_enabled) return;
+        const tag = query.tag;
         const viewer = self.tmux_viewer orelse {
             self.postTmuxQueryError(tag);
             return;
         };
-        viewer.queueUserQuery(cmd, tag) catch |err| {
+        // Its ids may mean something else to the next client's server.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (viewer.input_suspended or !self.tmuxIsCurrentClient(query.generation))
+            return self.postTmuxQueryError(tag);
+        viewer.queueUserQuery(query.data, tag) catch |err| {
             log.warn("failed to queue tmux query command err={}", .{err});
             self.postTmuxQueryError(tag);
             return;
@@ -2135,6 +2246,7 @@ pub const StreamHandler = struct {
                 _ = self.tmux_debug.tmux_put_bytes.fetchAdd(1, .monotonic);
             }
         }
+        if (comptime tmux_enabled) self.tmuxHoldShellOutput(&.{byte});
         const maybe = self.dcs.put(byte);
         if (comptime tmux_enabled) self.tmuxMaybeRecover(); // ROOTSHELL-TMUX (id=streamhandler-force-resync)
         var cmd = maybe orelse return;
@@ -2153,6 +2265,7 @@ pub const StreamHandler = struct {
         if (comptime !tmux_enabled) return 0;
         const consumed = self.dcs.putSlice(bytes);
         if (consumed == 0) return 0;
+        self.tmuxHoldShellOutput(bytes[0..consumed]);
         if (self.tmux_debug.enabled.load(.monotonic)) {
             _ = self.tmux_debug.tmux_put_bytes.fetchAdd(consumed, .monotonic);
         }
@@ -2241,6 +2354,7 @@ pub const StreamHandler = struct {
                         viewer.default_cursor_style = self.terminal.cursor.default_style;
                         viewer.default_cursor_blink = self.terminal.cursor.default_blink;
                         self.tmux_viewer = viewer;
+                        self.tmux_client_generation +%= 1;
                         self.tmux_active_flag.store(true, .monotonic); // ROOTSHELL-TMUX (id=streamhandler-tmux-active-flag)
                         // Warm the debug mirror for this gateway's lifetime so a
                         // snapshot taken after a hang (logging enabled late) is
@@ -2291,8 +2405,7 @@ pub const StreamHandler = struct {
                             // (id=streamhandler-detach-echo)
                             var probe_buf: ResyncProbeBuf = undefined;
                             var probe_nonce: ProbeNonce = undefined;
-                            const probe_queued = self.messageWriterChecked(termio.Message.writeReq(
-                                self.alloc,
+                            const probe_queued = self.messageWriterChecked(self.tmuxProbeMessage(
                                 buildResyncProbe(&probe_buf, &probe_nonce),
                             ) catch break :tmux);
                             // Count only if actually queued: sendBounded can drop
@@ -2420,7 +2533,13 @@ pub const StreamHandler = struct {
                 // memory — so we defer it to just after the loop.
                 var viewer_defunct = false;
                 var viewer_recover = false;
-                for (viewer.next(.{ .tmux = tmux })) |action| {
+                const was_suspended = viewer.input_suspended;
+                const actions = viewer.next(.{ .tmux = tmux });
+                // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
+                if (was_suspended and !viewer.input_suspended) {
+                    self.tmux_client_generation +%= 1;
+                }
+                for (actions) |action| {
                     // `{f}` would dump payloads (window topology, raw command
                     // bytes, server message text); log only the variant name.
                     log.debug("tmux viewer action={s}", .{@tagName(action)});
@@ -2502,6 +2621,7 @@ pub const StreamHandler = struct {
                                 log.warn("failed to snapshot tmux topology: {}", .{err});
                                 continue;
                             };
+                            snapshot.client_generation = self.tmux_client_generation;
                             self.surfaceMessageWriter(.{ .tmux_topology_changed = snapshot });
                         },
 

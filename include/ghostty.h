@@ -1235,6 +1235,9 @@ typedef struct {
   // "not zoomed" (id=tmux-zoom)
   uintptr_t zoomed_pane_id;
   bool has_zoomed_pane_id;
+  // ROOTSHELL-TMUX: sync_begin only; changes when another tmux client took over
+  // the gateway (id=snapshot-client-generation)
+  uintptr_t client_generation;
 } ghostty_tmux_op_s;
 
 typedef enum {
@@ -1521,7 +1524,8 @@ GHOSTTY_API void ghostty_surface_send_input(ghostty_surface_t, const char*, uint
 // stream_handler.zig's TmuxDebugSnapshot byte-for-byte; append-only, bump
 // abi_version. See docs/tmux-control-mode-fork.md.
 //
-// viewer_state: 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct
+// viewer_state: 0 none, 1 startup, 2 resync, 3 command_queue, 4 defunct,
+//   5 waiting for a new tmux client (see ghostty_surface_tmux_link_lost)
 // parser_state: 0 inactive, 1 idle, 2 notification, 3 block, 4 broken
 // in_flight_cmd_kind: 0 none, 1 list_windows, 2 pane_history, 3 pane_visible,
 //   4 pane_state, 5 tmux_version, 6 subscribe_titles, 7 pane_mode_query,
@@ -1613,6 +1617,14 @@ GHOSTTY_API void ghostty_surface_tmux_reset_prioritized(ghostty_surface_t, uintp
 // otherwise. Unlike tmux_resume this NEVER creates a viewer or enters control
 // mode, so it is safe to queue on a cadence without tracking in-flight messages.
 GHOSTTY_API void ghostty_surface_tmux_reprobe(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-reprobe)
+// The app now shows the windows of the client a sync_begin named. For the
+// gateway (before its first pane is created) and for each pane it keeps.
+GHOSTTY_API void ghostty_surface_tmux_adopt_client(ghostty_surface_t, uintptr_t client_generation); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-adopt-client)
+// The gateway's transport dropped; the next one starts a new tmux client. Keeps
+// the panes, discards their input, and rebuilds when that client announces itself.
+GHOSTTY_API void ghostty_surface_tmux_link_lost(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-link-lost)
+// Ends control mode, but only while still waiting for a client after link_lost.
+GHOSTTY_API void ghostty_surface_tmux_end_without_client(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-end-without-client)
 // Heartbeat nudge: retry pane work deferred by bounded renderer-lock timeouts
 // and re-send a dropped topology snapshot. Cheap/idempotent when idle.
 GHOSTTY_API void ghostty_surface_tmux_flush_deferred(ghostty_surface_t); // ROOTSHELL-TMUX FROZEN-ABI (id=ghostty-h-tmux-flush-deferred)

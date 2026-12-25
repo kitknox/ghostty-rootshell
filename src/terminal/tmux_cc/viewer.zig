@@ -366,6 +366,10 @@ pub const Viewer = struct {
     /// versions as necessary.
     tmux_version: []const u8,
 
+    /// Identifies the server process: pane ids mean nothing across a restart.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    server_id: []const u8 = "",
+
     /// Current control client size (columns and rows). Sent to tmux
     /// via `refresh-client -C` on startup so tmux knows our display
     /// dimensions. Updated externally via `setClientSize` when the
@@ -513,6 +517,36 @@ pub const Viewer = struct {
     /// the full handshake.
     /// ROOTSHELL-TMUX (id=viewer-active-first-recovery)
     reuse_resync_metadata: bool = false,
+
+    /// The transport dropped, so the client we were talking to is gone. Until a
+    /// new one announces itself nothing may be written, probes included: a login
+    /// shell could be reading. ROOTSHELL-TMUX (id=viewer-new-client)
+    awaiting_client: bool = false,
+
+    /// Pane input and app commands are dropped from the moment a client is lost
+    /// until the next one reported its windows. The server may have restarted
+    /// and reused our ids for other processes, and input sent before the probe
+    /// is answered would leave a sent-FIFO entry for its reply to consume.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    input_suspended: bool = false,
+
+    /// Times the new client's windows were asked for again.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    topology_retries: u8 = 0,
+
+    /// Kept panes need their colors reported again: a restarted server has no
+    /// report for them, and leaves OSC 10/11 queries unanswered.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    recolor_kept_panes: bool = false,
+
+    /// The user asked to detach. A resync drops the queued command, so the
+    /// marker sends it again, to whichever client is there by then.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    detach_requested: bool = false,
+
+    /// `%session-changed` arrived during the resync; the marker reports it.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    resync_session_changed: bool = false,
 
     /// Last client size whose tracked command tmux acknowledged. Comparing this
     /// with client_cols/client_rows lets a live reset preserve its short path
@@ -1596,6 +1630,7 @@ pub const Viewer = struct {
         if (self.tmux_version.len > 0) {
             self.alloc.free(self.tmux_version);
         }
+        self.alloc.free(self.server_id);
         {
             var it = self.pane_titles.iterator();
             while (it.next()) |kv| self.alloc.free(kv.value_ptr.*);
@@ -1764,7 +1799,9 @@ pub const Viewer = struct {
             }
         }
 
-        if (self.state != .command_queue) return;
+        // Kept panes are reported once the new client listed its windows.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (self.state != .command_queue or self.input_suspended) return;
         if (!self.supportsPaneColorReport()) return;
         const rfg = self.colors.foreground.get() orelse return;
         const rbg = self.reportedBackground() orelse return;
@@ -2242,6 +2279,28 @@ pub const Viewer = struct {
         self.state = .resync;
     }
 
+    /// The tmux client on the other end is gone (`awaiting`) or a new one has
+    /// taken over the stream. Like `forceReset`, but from any live state, and
+    /// nothing the old client negotiated is reused: flags, size and
+    /// subscriptions belong to a client. The caller realigns the parser, and
+    /// sends the probe once there is a client to answer it.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    pub fn restartForNewClient(self: *Viewer, awaiting: bool) void {
+        if (self.state == .defunct) return;
+        self.resetCommandPipeline();
+        self.recovery_new_panes_incrementally = true;
+        self.reuse_resync_metadata = false;
+        self.last_applied_client_size = null;
+        self.flagAllPanesForReset();
+        self.reset_pending = false;
+        self.awaiting_client = awaiting;
+        self.input_suspended = true;
+        self.topology_retries = 0;
+        self.recolor_kept_panes = true;
+        self.resync_session_changed = false;
+        self.state = .resync;
+    }
+
     /// Record that a full reset is wanted even though we cannot start one right
     /// now (the viewer is mid-resync — e.g. a cheaper wedge `forceResync` is
     /// already in flight). The in-flight resync's marker handler (`nextResync`)
@@ -2397,6 +2456,25 @@ pub const Viewer = struct {
             .enter => unreachable,
             .exit, .broken => return self.defunct(),
 
+            // Left over from the client that is gone, a late probe reply
+            // included. ROOTSHELL-TMUX (id=viewer-new-client)
+            else => if (self.awaiting_client) return &.{},
+        }
+
+        switch (n) {
+            .enter, .exit, .broken => unreachable,
+
+            // A new client may be attached to another session than the last.
+            // ROOTSHELL-TMUX (id=viewer-new-client)
+            .session_changed => |info| {
+                self.session_id = info.id;
+                var win_arena = self.windows_arena.promote(self.alloc);
+                defer self.windows_arena = win_arena.state;
+                self.session_name = win_arena.allocator().dupe(u8, info.name) catch "";
+                self.resync_session_changed = true;
+                return &.{};
+            },
+
             // Command-output blocks: the only one we care about is the resume
             // probe's, identified by `resync_marker` in its content. Anything
             // else is a block buffered before the reattach — drop it. We must
@@ -2450,7 +2528,19 @@ pub const Viewer = struct {
                 _ = arena.reset(.free_all);
                 const reuse_metadata = self.reuse_resync_metadata;
                 self.reuse_resync_metadata = false;
-                return self.enterCommandQueue(arena.allocator(), if (reuse_metadata)
+                if (self.detach_requested) {
+                    const cmd = self.alloc.dupe(u8, "detach-client\n") catch return self.defunct();
+                    return self.enterCommandQueue(arena.allocator(), &.{.{ .user = cmd }}) catch {
+                        self.alloc.free(cmd);
+                        return self.defunct();
+                    };
+                }
+                // A new client stays sizeless like at startup, or windows would
+                // be captured at the global size before the app sends their own.
+                // ROOTSHELL-TMUX (id=viewer-new-client)
+                const rebuild = self.enterCommandQueue(arena.allocator(), if (self.input_suspended)
+                    &.{ .enable_pause, .tmux_version, .list_windows }
+                else if (reuse_metadata)
                     if (self.last_applied_client_size) |last|
                         if (last.cols == self.client_cols and last.rows == self.client_rows)
                             &.{.list_windows}
@@ -2476,6 +2566,13 @@ pub const Viewer = struct {
                     log.warn("resync: failed to queue rebuild, becoming defunct", .{});
                     return self.defunct();
                 };
+                if (!self.resync_session_changed) return rebuild;
+                self.resync_session_changed = false;
+                // Best effort, like the startup report: the rebuild must go out.
+                const actions = arena.allocator().alloc(Action, rebuild.len + 1) catch return rebuild;
+                actions[0] = .{ .session_info = .{ .id = self.session_id, .name = self.session_name } };
+                @memcpy(actions[1..], rebuild);
+                return actions;
             },
 
             // Any other notification (live %output, %window-*, %session-changed,
@@ -2605,6 +2702,21 @@ pub const Viewer = struct {
         // command completes (block_end/block_err) or the queue is reset
         // (session_changed).
         var command_consumed = !self.command_in_flight;
+
+        // Until the new client listed its windows, a change to them would be
+        // applied to the ones we kept, and pass for that list.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (self.input_suspended) switch (n) {
+            .enter, .exit, .broken, .block_end, .block_err, .session_changed => {},
+            // tmux says this once and then stays quiet. Queued ahead of the
+            // capture that recovers what it discarded.
+            .pause => |info| {
+                self.queueCommands(&.{.{ .continue_pane = info.pane_id }}) catch
+                    log.warn("failed to queue continue_pane for pane={}", .{info.pane_id});
+                return actions.items;
+            },
+            else => return actions.items,
+        };
 
         switch (n) {
             .enter => unreachable,
@@ -3913,7 +4025,8 @@ pub const Viewer = struct {
                     self.recovery_jobs.append(self.alloc, .{
                         .window_id = window_id,
                         .pane_id = pane_id,
-                        .colors_before_capture = cold_reconstruction,
+                        .colors_before_capture = cold_reconstruction or
+                            (existed and self.recolor_kept_panes),
                     }) catch |err| {
                         // Same OOM degradation as the former eager queue: reuse
                         // the pre-discard grid rather than strand the pane.
@@ -4116,6 +4229,8 @@ pub const Viewer = struct {
         // This is the same tmux control client, so its acknowledged size remains
         // valid across a session switch just like its stored current dimensions.
         replacement.last_applied_client_size = self.last_applied_client_size;
+        replacement.input_suspended = self.input_suspended; // ROOTSHELL-TMUX (id=viewer-new-client)
+        replacement.detach_requested = self.detach_requested;
 
         // Our actions must start out empty so we don't mix arenas
         assert(actions.items.len == 0);
@@ -4152,6 +4267,7 @@ pub const Viewer = struct {
 
         // Transfer preserved version to replacement
         replacement.tmux_version = try replacement.alloc.dupe(u8, self.tmux_version);
+        replacement.server_id = try replacement.alloc.dupe(u8, self.server_id);
 
         // Save arena state back before swap
         replacement.action_arena = arena.state;
@@ -4249,6 +4365,12 @@ pub const Viewer = struct {
             }
             self.last_error = .control_error; // ROOTSHELL-TMUX (id=control-error-code)
             log.info("tmux command {s} returned %error", .{@tagName(command)});
+            if (self.input_suspended) switch (command) {
+                .list_windows => return self.retryNewClientTopology(),
+                // The detach that follows the last retry.
+                .user => if (self.detach_requested) return error.NoTopology,
+                else => {},
+            };
             // pane_state is the LAST command of the capture sequence and is what
             // un-gates live output (marks panes initialized). Even when it errors
             // we must still mark panes initialized — otherwise live %output for
@@ -4505,11 +4627,14 @@ pub const Viewer = struct {
                 }
             },
 
-            .list_windows => try self.receivedListWindows(
-                arena_alloc,
-                actions,
-                content,
-            ),
+            .list_windows => {
+                // ROOTSHELL-TMUX (id=viewer-new-client)
+                if (self.input_suspended and !self.listsWindow(content))
+                    return self.retryNewClientTopology();
+                try self.receivedListWindows(arena_alloc, actions, content);
+                self.input_suspended = false;
+                self.recolor_kept_panes = false;
+            },
 
             .pane_history => |cap| try self.receivedPaneHistory(
                 cap.screen_key,
@@ -4543,24 +4668,52 @@ pub const Viewer = struct {
         const line = std.mem.trim(u8, content, " \t\r\n");
         if (line.len == 0) return;
 
-        const data = output.parseFormatStruct(
-            Format.tmux_version.Struct(),
-            line,
-            Format.tmux_version.delim,
-        ) catch {
-            log.info("failed to parse tmux version: {s}", .{line});
-            return;
-        };
+        var fields = std.mem.splitScalar(u8, line, Format.tmux_version.delim);
+        const version = fields.first();
+        const server_id = fields.rest();
+        if (!std.mem.eql(u8, server_id, self.server_id)) {
+            const new_id = try self.alloc.dupe(u8, server_id);
+            const restarted = self.server_id.len > 0;
+            self.alloc.free(self.server_id);
+            self.server_id = new_id;
+            // Input is held until list-windows, so none can be meant for what
+            // these panes used to show. ROOTSHELL-TMUX (id=viewer-new-client)
+            if (restarted and self.input_suspended) try self.forgetServer();
+        }
 
         // Dupe into a temp BEFORE freeing the old buffer: if the dupe fails
         // (OOM), `self.tmux_version` must keep pointing at valid memory, not a
         // freed buffer with len > 0 (which deinit and sessionChanged would then
         // double-free / read-after-free). ROOTSHELL-TMUX (id=viewer-version-dupe)
-        const dup = try self.alloc.dupe(u8, data.version);
+        const dup = try self.alloc.dupe(u8, version);
         if (self.tmux_version.len > 0) {
             self.alloc.free(self.tmux_version);
         }
         self.tmux_version = dup;
+    }
+
+    /// Drops what the last server's windows were called and what its panes
+    /// showed. The new client is sent all of it again.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    fn forgetServer(self: *Viewer) !void {
+        for ([_]*PaneTitlesMap{ &self.pane_titles, &self.minimized_panes }) |map| {
+            var values = map.valueIterator();
+            while (values.next()) |value| self.alloc.free(value.*);
+            map.clearRetainingCapacity();
+        }
+        var it = self.panes.iterator();
+        while (it.next()) |kv| {
+            const pane = kv.value_ptr.*;
+            const render_mutex = self.lockPaneBounded(
+                pane,
+                kv.key_ptr.*,
+                PANE_LOCK_CAPTURE_BUDGET_NS,
+            ) orelse continue;
+            defer pane.unlockRenderer(render_mutex);
+            try self.applyPaneHistory(pane, .alternate, "");
+            try self.applyPaneHistory(pane, .primary, "");
+            wakePane(pane);
+        }
     }
 
     fn supportsPaneColorReport(self: *const Viewer) bool {
@@ -4622,6 +4775,37 @@ pub const Viewer = struct {
             .pane_id = pane_id,
             .mode = mode,
         } });
+    }
+
+    /// Whether a list-windows reply holds at least one usable window. Checked
+    /// before the kept panes are replaced by what it says.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    fn listsWindow(self: *const Viewer, content: []const u8) bool {
+        var arena: ArenaAllocator = .init(self.alloc);
+        defer arena.deinit();
+        var it = std.mem.splitScalar(u8, content, '\n');
+        while (it.next()) |line_raw| {
+            const line = std.mem.trim(u8, line_raw, " \t\r");
+            if (line.len == 0) continue;
+            const data = output.parseFormatStruct(
+                Format.list_windows.Struct(),
+                line,
+                Format.list_windows.delim,
+            ) catch continue;
+            _ = Layout.parseServer(arena.allocator(), data.window_layout) catch continue;
+            return true;
+        }
+        return false;
+    }
+
+    /// Nothing works until the new client's windows are known, so ask again,
+    /// and detach rather than leave the panes dead. The client still answers;
+    /// just dropping the viewer would leave it writing into the shell.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    fn retryNewClientTopology(self: *Viewer) !void {
+        if (self.topology_retries >= 3) return self.requestDetach();
+        self.topology_retries += 1;
+        try self.queueCommands(&.{.list_windows});
     }
 
     fn receivedListWindows(
@@ -6371,11 +6555,24 @@ pub const Viewer = struct {
         const action: Action = .{ .command = builder.writer.buffered() };
 
         // Add our commands
-        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len);
-        try self.command_owners.ensureUnusedCapacity(self.alloc, commands.len);
+        const queued = self.command_queue.len();
+        try self.command_queue.ensureUnusedCapacity(self.alloc, commands.len + 1);
+        try self.command_owners.ensureUnusedCapacity(self.alloc, commands.len + 1);
         for (commands) |cmd| {
             self.command_queue.appendAssumeCapacity(cmd);
             self.command_owners.appendAssumeCapacity(.ordinary);
+        }
+
+        // Whatever the app queued during a resync goes behind them: the head
+        // has to be the command being sent. ROOTSHELL-TMUX
+        // (id=viewer-new-client)
+        for (0..queued) |_| {
+            const cmd = self.command_queue.first().?.*;
+            const owner = self.command_owners.first().?.*;
+            self.command_queue.deleteOldest(1);
+            self.command_owners.deleteOldest(1);
+            self.command_queue.appendAssumeCapacity(cmd);
+            self.command_owners.appendAssumeCapacity(owner);
         }
 
         // Move into the command queue state
@@ -6510,6 +6707,13 @@ pub const Viewer = struct {
         try self.queueCommands(&.{.{ .user = copy }});
     }
 
+    /// Detach this client, now or once a resync has a client to tell.
+    /// ROOTSHELL-TMUX (id=viewer-new-client)
+    pub fn requestDetach(self: *Viewer) Allocator.Error!void {
+        self.detach_requested = true;
+        if (self.state != .resync) try self.queueUserCommand("detach-client\n");
+    }
+
     /// Queue an app-issued query command whose response is delivered back
     /// as a `command_response` action carrying `tag`. Same serialization
     /// rationale as `queueUserCommand`. A missing trailing newline is
@@ -6589,6 +6793,9 @@ pub const Viewer = struct {
             // ROOTSHELL-TMUX (id=viewer-drop-multipane-resize)
             return;
         }
+        // The window selected above is still recovered first.
+        // ROOTSHELL-TMUX (id=viewer-new-client)
+        if (self.input_suspended) return;
         try self.queueUserCommand(cmd);
     }
 
@@ -7264,7 +7471,7 @@ const Format = struct {
 
     const tmux_version: Format = .{
         .delim = ' ',
-        .vars = &.{.version},
+        .vars = &.{ .version, .pid, .start_time },
     };
 
     const pane_mode: Format = .{
@@ -7362,6 +7569,10 @@ fn testBlock(content: []const u8, flags: usize) control.Block {
 
 fn blockEnd(content: []const u8) control.Notification {
     return .{ .block_end = testBlock(content, 1) };
+}
+
+fn blockErr(content: []const u8) control.Notification {
+    return .{ .block_err = testBlock(content, 1) };
 }
 
 fn serverBlockEnd(content: []const u8) control.Notification {
@@ -11147,6 +11358,171 @@ test "select-window reprioritizes discard recovery at the next command boundary"
     // second capture. There is still only one recovery command in the queue.
     actions = viewer.next(.{ .tmux = blockEnd("") });
     try testing.expect(std.mem.indexOf(u8, firstCommandAction(actions).?, "-t %0") != null);
+    try testing.expectEqual(@as(usize, 1), viewer.command_queue.len());
+}
+
+test "a new client renegotiates everything and recaptures panes" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    try acknowledgeClientSize(&viewer, 80, 24);
+
+    viewer.colors.foreground.default = .{ .r = 1, .g = 2, .b = 3 };
+    // The link drops, possibly more than once, then a new client starts.
+    viewer.restartForNewClient(true);
+    viewer.restartForNewClient(true);
+    try testing.expect(viewer.awaiting_client);
+    try testing.expect(viewer.panes.contains(0));
+    // A command queued meanwhile must not displace the handshake.
+    try viewer.queueUserCommand("select-pane -t %0\n");
+    viewer.restartForNewClient(false);
+    try testing.expect(!viewer.awaiting_client);
+    try testing.expect(viewer.command_queue.empty());
+    try viewer.queueUserCommand("select-pane -t %0\n");
+
+    // Its startup handshake is not the answer to our probe, and input would
+    // desync the FIFO until that arrives.
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = blockEnd("") }).len);
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{
+        .session_changed = .{ .id = 7, .name = "other" },
+    } }).len);
+    try testing.expect(viewer.input_suspended);
+
+    var actions = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $7") });
+    try testing.expectEqual(@as(usize, 7), actions[0].session_info.id);
+    try testing.expectEqualStrings("other", actions[0].session_info.name);
+    // No size: the app sends them all once the windows are known.
+    try testing.expectEqualStrings(
+        "refresh-client -f " ++ CLIENT_FLAGS ++ "\n",
+        firstCommandAction(actions).?,
+    );
+    // Ids may be reused by a restarted server: nothing until its topology is in.
+    try testing.expect(viewer.input_suspended);
+    const queued = viewer.command_queue.len();
+    try viewer.queueRelayedPaneCommand("kill-pane -t %0\n");
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{ .window_add = .{ .id = 5 } } }).len);
+    try testing.expectEqual(queued, viewer.command_queue.len());
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "display-message"));
+    actions = viewer.next(.{ .tmux = blockEnd("3.8a") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    try testing.expect(!viewer.title_subscription_queued);
+    // A theme change must not report to panes that may be gone.
+    const listing = viewer.command_queue.len();
+    viewer.updateColors(.{ .r = 1, .g = 2, .b = 3 }, .{ .r = 4, .g = 5, .b = 6 }, null, null);
+    try testing.expectEqual(listing, viewer.command_queue.len());
+    // Neither an error nor an empty list is a topology: ask again, keep panes.
+    actions = viewer.next(.{ .tmux = blockErr("no such session") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "select-pane"));
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    actions = viewer.next(.{ .tmux = blockEnd("garbage") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    try testing.expect(viewer.input_suspended and viewer.panes.contains(0));
+    actions = viewer.next(.{ .tmux = blockEnd("$7 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") });
+    try testing.expect(!viewer.input_suspended);
+    // A restarted server has no colors for a pane id we already knew.
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "refresh-client -r"));
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "refresh-client -r"));
+    actions = viewer.next(.{ .tmux = blockEnd("") });
+    try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "capture-pane"));
+    try testing.expect(viewer.panes.get(0).?.recovery_pending);
+}
+
+test "a restarted server's panes do not show the old contents" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    inline for (.{ .{ "3.8a 10 1000", true }, .{ "3.8a 11 2000", false } }) |case| {
+        var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+        defer viewer.deinit();
+        try driveStartupOneWindow(&viewer);
+        viewer.server_id = try testing.allocator.dupe(u8, "10 1000");
+        const pane = viewer.panes.get(0).?;
+        try pane.terminal.printString("old program");
+        try viewer.setPaneTitle(0, "old title");
+        _ = try viewer.setMinimizedPanes(0, "%0 ");
+
+        viewer.restartForNewClient(false);
+        _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+        _ = viewer.next(.{ .tmux = blockEnd("") });
+        _ = viewer.next(.{ .tmux = blockEnd(case[0]) });
+        try testing.expect(viewer.input_suspended);
+        const shown = try pane.terminal.plainString(testing.allocator);
+        defer testing.allocator.free(shown);
+        try testing.expectEqual(case[1], std.mem.indexOf(u8, shown, "old program") != null);
+        try testing.expectEqualStrings(if (case[1]) "old title" else "zsh", viewer.resolveWindowTitle(0, "zsh"));
+        try testing.expectEqual(case[1], viewer.isMinimized(0, 0));
+        try testing.expectEqualStrings("3.8a", viewer.tmux_version);
+        try testing.expectEqualStrings(case[0][5..], viewer.server_id);
+    }
+}
+
+test "a pane paused before the new client listed its windows continues" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    viewer.restartForNewClient(false);
+    _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+    _ = viewer.next(.{ .tmux = blockEnd("") });
+    _ = viewer.next(.{ .tmux = blockEnd("3.8a") });
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{ .pause = .{ .pane_id = 0 } } }).len);
+    const actions = viewer.next(.{ .tmux = blockEnd("$0 @0 1 0 0 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 bash") });
+    try testing.expectEqualStrings("refresh-client -A '%0:continue'\n", firstCommandAction(actions).?);
+    // The capture follows it.
+    try testing.expect(viewer.panes.get(0).?.recovery_pending);
+}
+
+test "a lost client's leftovers do not end the wait for the next one" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    const session_id = viewer.session_id;
+    viewer.restartForNewClient(true);
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = .{
+        .session_changed = .{ .id = 9, .name = "stale" },
+    } }).len);
+    try testing.expectEqual(@as(usize, 0), viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $9") }).len);
+    try testing.expect(viewer.isResyncing());
+    try testing.expect(viewer.awaiting_client and viewer.input_suspended);
+    try testing.expectEqual(session_id, viewer.session_id);
+}
+
+test "a new client that never lists a window ends control mode" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    viewer.restartForNewClient(false);
+    _ = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+    _ = viewer.next(.{ .tmux = blockEnd("") });
+    _ = viewer.next(.{ .tmux = blockEnd("3.8a") });
+    for (0..3) |_| {
+        const actions = viewer.next(.{ .tmux = blockErr("no") });
+        try testing.expect(std.mem.startsWith(u8, firstCommandAction(actions).?, "list-windows"));
+    }
+    const actions = viewer.next(.{ .tmux = blockErr("no") });
+    try testing.expectEqualStrings("detach-client\n", firstCommandAction(actions).?);
+    try testing.expect(viewer.input_suspended);
+    _ = viewer.next(.{ .tmux = blockErr("no") });
+    try testing.expectEqual(.defunct, viewer.state);
+}
+
+test "a detach requested during an outage reaches the next client" {
+    // ROOTSHELL-TMUX (id=viewer-new-client)
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    viewer.restartForNewClient(true);
+    try viewer.requestDetach();
+    try testing.expect(viewer.command_queue.empty());
+    viewer.restartForNewClient(true);
+    viewer.restartForNewClient(false);
+    const actions = viewer.next(.{ .tmux = blockEnd(Viewer.resync_marker ++ " $0") });
+    try testing.expectEqualStrings("detach-client\n", firstCommandAction(actions).?);
+    // Exactly once, and nothing behind it.
     try testing.expectEqual(@as(usize, 1), viewer.command_queue.len());
 }
 

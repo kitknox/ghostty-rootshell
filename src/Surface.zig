@@ -1476,6 +1476,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                 return;
             };
             errdefer payload.deinit();
+            payload.client_generation = snapshot.client_generation;
 
             // Dispatch to the apprt. On success (callback returns true) the
             // handler OWNS the payload and frees it via
@@ -1509,7 +1510,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             // WriteReq.Small holds only 38. Use writeReq() to handle
             // the size decision for the small case; stable and alloc
             // map directly since their layouts are compatible.
-            const bytes: []const u8 = switch (w) {
+            const bytes: []const u8 = switch (w.req) {
                 .small => |v| v.data[0..v.len],
                 .stable => |v| v,
                 .alloc => |v| v.data,
@@ -1525,16 +1526,14 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             // keystroke latency: it only fires once a pane is interactive, after
             // the capture sequence, where a stray block is harmless.
             if (!std.mem.startsWith(u8, bytes, "send-keys")) {
-                const copy = self.alloc.dupe(u8, bytes) catch null;
-                switch (w) {
+                const copy: ?*termio.Message.TmuxWrite =
+                    termio.Message.TmuxWrite.create(self.alloc, bytes, w.generation, false) catch null;
+                switch (w.req) {
                     .alloc => |v| v.alloc.free(v.data),
                     else => {},
                 }
                 if (copy) |c| {
-                    self.queueIo(.{ .tmux_pane_command = .{
-                        .alloc = self.alloc,
-                        .data = c,
-                    } }, .unlocked);
+                    self.queueIo(.{ .tmux_pane_command = c }, .unlocked);
                 } else {
                     log.warn("tmux pane-command alloc failed, dropping", .{});
                 }
@@ -1555,16 +1554,14 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             // (mirrors the .tmux_pane_command branch); the IO thread frees it.
             // Usually a keystroke; can be a full batched paste (~3.1x the
             // pasted bytes), transient and freed after the pty write.
-            const sk_copy = self.alloc.dupe(u8, bytes) catch null;
-            switch (w) {
+            const sk_copy: ?*termio.Message.TmuxWrite =
+                termio.Message.TmuxWrite.create(self.alloc, bytes, w.generation, false) catch null;
+            switch (w.req) {
                 .alloc => |v| v.alloc.free(v.data),
                 else => {},
             }
             if (sk_copy) |c| {
-                self.queueIo(.{ .tmux_send_keys = .{
-                    .alloc = self.alloc,
-                    .data = c,
-                } }, .unlocked);
+                self.queueIo(.{ .tmux_send_keys = c }, .unlocked);
             } else {
                 log.warn("tmux send-keys alloc failed, dropping", .{});
             }

@@ -170,6 +170,10 @@ pub const Variable = enum {
     session_id,
     /// Server version (e.g., `3.5a`).
     version,
+    /// Server process id.
+    pid,
+    /// When the server started, in seconds since the epoch.
+    start_time,
     /// 1 if window is the current window in the session.
     window_active,
     /// Unique window ID prefixed with `@` (e.g., `@0`, `@42`).
@@ -247,6 +251,8 @@ pub const Variable = enum {
             .pane_private_modes,
             .pane_tabs,
             .version,
+            .pid,
+            .start_time,
             .window_layout,
             .window_visible_layout,
             .window_name,
@@ -294,6 +300,8 @@ pub const Variable = enum {
             .pane_private_modes,
             .pane_tabs,
             .version,
+            .pid,
+            .start_time,
             .window_layout,
             .window_visible_layout,
             .window_name,

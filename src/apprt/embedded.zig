@@ -35,6 +35,7 @@ const TmuxDebugSnapshot = @import("../termio/stream_handler.zig").TmuxDebugSnaps
 // ROOTSHELL-TMUX (id=embedded-tmux-command-with-reply): heap payload type for
 // the app-issued query message.
 const TmuxQueryCommand = @import("../termio.zig").Message.TmuxQueryCommand;
+const TmuxWrite = @import("../termio.zig").Message.TmuxWrite; // ROOTSHELL-TMUX (id=termio-msg-tmux-write)
 
 const log = std.log.scoped(.embedded_window);
 
@@ -663,6 +664,10 @@ pub const Surface = struct {
     /// deinit. Null for non-tmux surfaces.
     tmux_relay_writer: ?*apprt.surface.SurfaceRelayWriter = null, // ROOTSHELL-TMUX (id=embedded-relay-field)
 
+    /// For a gateway: the tmux client whose windows the app shows. App thread
+    /// only. ROOTSHELL-TMUX (id=embedded-tmux-adopt-client)
+    tmux_adopted_client: u32 = 0,
+
     /// The current title of the surface. The embedded apprt saves this so
     /// that getTitle works without the implementer needing to save it.
     title: ?[:0]const u8 = null,
@@ -888,6 +893,7 @@ pub const Surface = struct {
             .parent_id = parent.core_surface.id,
             .app = .{ .rt_app = app, .mailbox = &app.core_app.mailbox },
             .alloc = alloc,
+            .client_generation = parent.tmux_adopted_client,
         };
 
         // Initialize the core surface with a tmux backend.
@@ -2978,6 +2984,9 @@ pub const CAPI = struct {
         /// window_id carries has_window_id). ROOTSHELL-TMUX (id=tmux-zoom)
         zoomed_pane_id: usize = 0,
         has_zoomed_pane_id: bool = false,
+        /// sync_begin: changes when another tmux client took over the gateway.
+        /// ROOTSHELL-TMUX (id=snapshot-client-generation)
+        client_generation: usize = 0,
     };
 
     export fn ghostty_tmux_reconcile_op_count(payload: *TmuxReconcilePayload) usize {
@@ -2991,7 +3000,10 @@ pub const CAPI = struct {
     ) bool {
         if (index >= payload.ops.len) return false;
         switch (payload.ops[index]) {
-            .sync_windows_begin => out.* = .{ .tag = .sync_begin },
+            .sync_windows_begin => out.* = .{
+                .tag = .sync_begin,
+                .client_generation = payload.client_generation,
+            },
             .sync_windows_end => out.* = .{ .tag = .sync_end },
             .ensure_window => |w| out.* = .{
                 .tag = .ensure_window,
@@ -3397,6 +3409,50 @@ pub const CAPI = struct {
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-reprobe)
 
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-adopt-client)
+    // ghostty_surface_tmux_adopt_client tells the gateway, or a pane kept from an
+    // earlier client, that the app now shows the windows of the client a
+    // sync_begin named in `client_generation`. Everything sent through it from
+    // here on is meant for that client; the core drops what was meant for
+    // another. Call it for the gateway before creating that client's first pane:
+    // new panes inherit it. App thread only. Keep the signature stable.
+    export fn ghostty_surface_tmux_adopt_client(surface: *Surface, client_generation: usize) void {
+        const generation: u32 = @truncate(client_generation);
+        const relay = surface.tmux_relay_writer orelse {
+            surface.tmux_adopted_client = generation;
+            return;
+        };
+        surface.core_surface.io.queueMessage(.{ .tmux_adopt_client = .{
+            .target = &relay.client_generation,
+            .generation = generation,
+        } }, .unlocked);
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-adopt-client)
+
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-link-lost)
+    // ghostty_surface_tmux_link_lost tells a live gateway that its transport
+    // dropped and that a NEW `tmux -CC` client may follow on the next one. The
+    // projected panes stay; pane input is discarded and nothing is written until
+    // that client's `ESC P 1000 p` arrives, which rebuilds the gateway. Call it
+    // before dialing again. Not for transports whose tmux client survives (tssh).
+    // No-op without a viewer. Keep the signature stable.
+    export fn ghostty_surface_tmux_link_lost(surface: *Surface) void {
+        surface.core_surface.io.tmux_link_lost_pending.store(true, .release);
+        surface.core_surface.io.queueMessage(.{ .tmux_link_lost = {} }, .unlocked);
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-link-lost)
+
+    // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-end-without-client)
+    // ghostty_surface_tmux_end_without_client ends control mode like
+    // ghostty_surface_tmux_force_exit, but only while the gateway still waits for
+    // a client after ghostty_surface_tmux_link_lost: tmux never started, so the
+    // connection leads to a shell. No-op if a client arrived in the meantime.
+    // Keep the signature stable.
+    export fn ghostty_surface_tmux_end_without_client(surface: *Surface) void {
+        surface.core_surface.io.queueMessage(.{ .tmux_end_without_client = {} }, .unlocked);
+    }
+    // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-end-without-client)
+
     // ROOTSHELL-TMUX BEGIN FROZEN-ABI (id=embedded-tmux-flush-deferred)
     // ghostty_surface_tmux_flush_deferred retries tmux pane work deferred by
     // bounded renderer-lock timeouts (spilled %output, deferred resizes,
@@ -3462,12 +3518,13 @@ pub const CAPI = struct {
         ptr: [*]const u8,
         len: usize,
     ) void {
-        const alloc = surface.app.core_app.alloc;
-        const copy = alloc.dupe(u8, ptr[0..len]) catch return;
-        surface.core_surface.io.queueMessage(.{ .tmux_pane_command = .{
-            .alloc = alloc,
-            .data = copy,
-        } }, .unlocked);
+        const write = TmuxWrite.create(
+            surface.app.core_app.alloc,
+            ptr[0..len],
+            surface.tmux_adopted_client,
+            false,
+        ) catch return;
+        surface.core_surface.io.queueMessage(.{ .tmux_pane_command = write }, .unlocked);
     }
     // ROOTSHELL-TMUX END FROZEN-ABI (id=embedded-tmux-command)
 
@@ -3502,6 +3559,7 @@ pub const CAPI = struct {
             .alloc = alloc,
             .data = copy,
             .tag = tag,
+            .generation = surface.tmux_adopted_client,
         };
         surface.core_surface.io.queueMessage(
             .{ .tmux_query_command = payload },

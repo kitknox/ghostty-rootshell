@@ -97,6 +97,11 @@ tmux_mutex: std.Io.Mutex = .init,
 /// message and the pipe read otherwise race to tmux_mutex in either order).
 tmux_reset_pending: std.atomic.Value(bool) = .init(false),
 
+/// ROOTSHELL-TMUX (id=termio-tmux-link-lost-barrier): the same barrier for
+/// `ghostty_surface_tmux_link_lost`. Drained late, the message would reset the
+/// client that already announced itself on the next connection.
+tmux_link_lost_pending: std.atomic.Value(bool) = .init(false),
+
 /// Preferred tmux window for the pending full reset. `maxInt(usize)` means the
 /// legacy no-preference behavior. Published before tmux_reset_pending so the
 /// read-side reset barrier observes a coherent request.
@@ -957,6 +962,16 @@ fn processOutputTmuxPrefix(self: *Termio, buf: []const u8) ?[]const u8 {
         h.tmuxDbgReadSite(.awaiting_gateway_lock, 0);
         self.tmux_mutex.lockUncancelable(global.io());
         h.tmuxDbgReadSite(.parsing, 0);
+
+        // Consumed even when unhooked, or it would hit the next gateway.
+        // ROOTSHELL-TMUX (id=termio-tmux-link-lost-barrier)
+        if (self.tmux_link_lost_pending.load(.monotonic) and
+            self.tmux_link_lost_pending.cmpxchgStrong(true, false, .acquire, .monotonic) == null)
+        {
+            h.tmux_unlocked_io = true;
+            defer h.tmux_unlocked_io = false;
+            h.tmuxLinkLost();
+        }
 
         // Post-force-exit drain: swallow the wedged control backlog up to the
         // %exit + ST boundary (or budget/deadline) before normal processing.

@@ -68,6 +68,8 @@ pub const CursorStyle = enum(c_int) {
     block = 1,
     underline = 2,
     block_hollow = 3,
+    corners = 4,
+    ibeam = 5,
     _,
 
     /// Convert a core cursor style. Every core style has a C value.
@@ -77,6 +79,8 @@ pub const CursorStyle = enum(c_int) {
             .block => .block,
             .underline => .underline,
             .block_hollow => .block_hollow,
+            .corners => .corners,
+            .ibeam => .ibeam,
         };
     }
 
@@ -89,6 +93,8 @@ pub const CursorStyle = enum(c_int) {
             .block => .block,
             .underline => .underline,
             .block_hollow => .block_hollow,
+            .corners => .corners,
+            .ibeam => .ibeam,
             _ => null,
         };
     }

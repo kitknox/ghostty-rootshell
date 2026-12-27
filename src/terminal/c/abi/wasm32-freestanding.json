@@ -2307,6 +2307,8 @@
         "BLOCK": 1,
         "UNDERLINE": 2,
         "BLOCK_HOLLOW": 3,
+        "CORNERS": 4,
+        "IBEAM": 5,
         "MAX_VALUE": 2147483647
       }
     },
@@ -3140,6 +3142,7 @@
         "KITTY_DESKTOP_NOTIFICATION": 26,
         "UNKNOWN": 27,
         "PROGRAM_STATUS": 28,
+        "ITERM2_IMAGE": 29,
         "TYPE_MAX_VALUE": 2147483647
       }
     },

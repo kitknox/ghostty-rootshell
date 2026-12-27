@@ -104,8 +104,9 @@ pub const Contents = struct {
         // can produce arbitrarily many glyphs in one column.
         const fg_row_capacity = @as(usize, size.columns) * 3;
 
-        // The cursor lists need just one cell. The rest get the full capacity.
-        fg_rows[0] = try .initCapacity(alloc, 1);
+        // The cursor lists need just one cell, plus one for the cursor's
+        // shadow in the first. The rest get the full capacity.
+        fg_rows[0] = try .initCapacity(alloc, 2);
         fg_rows[row_count + 1] = try .initCapacity(alloc, 1);
         for (fg_rows[1 .. row_count + 1]) |*row| {
             row.* = try .initCapacity(alloc, fg_row_capacity);
@@ -133,10 +134,14 @@ pub const Contents = struct {
     }
 
     /// Set the cursor value. If the value is null then the cursor is hidden.
+    ///
+    /// ROOTSHELL-CURSOR: the shadow is drawn before all text, whichever list
+    /// the cursor itself goes in.
     pub fn setCursor(
         self: *Contents,
         v: ?shaderpkg.CellText,
         cursor_style: ?renderer.CursorStyle,
+        shadow: ?shaderpkg.CellText,
     ) void {
         if (self.size.rows == 0) return;
         self.fg_rows[0].clearRetainingCapacity();
@@ -144,25 +149,25 @@ pub const Contents = struct {
 
         const cell = v orelse return;
         const style = cursor_style orelse return;
+        if (shadow) |s| self.fg_rows[0].appendAssumeCapacity(s);
 
         switch (style) {
             // Block cursors should be drawn first
             .block => self.fg_rows[0].appendAssumeCapacity(cell),
             // Other cursor styles should be drawn last
-            .block_hollow, .bar, .underline, .lock, .rootshell => self.fg_rows[self.size.rows + 1].appendAssumeCapacity(cell),
+            .block_hollow, .bar, .underline, .lock, .rootshell, .corners, .ibeam => self.fg_rows[self.size.rows + 1].appendAssumeCapacity(cell),
         }
     }
 
     /// Returns the current cursor glyph if present, checking both cursor lists.
     pub fn getCursorGlyph(self: *Contents) ?shaderpkg.CellText {
         if (self.size.rows == 0) return null;
-        if (self.fg_rows[0].items.len > 0) {
-            return self.fg_rows[0].items[0];
-        }
+        // Last first: the first list can hold a shadow before the cursor, or
+        // the shadow of a cursor in the last list.
         if (self.fg_rows[self.size.rows + 1].items.len > 0) {
             return self.fg_rows[self.size.rows + 1].items[0];
         }
-        return null;
+        return self.fg_rows[0].getLastOrNull();
     }
 
     /// Access a background cell. Prefer this function over direct indexing
@@ -364,8 +369,9 @@ test Contents {
             try testing.expectEqual(.{ 0, 0, 0, 0 }, c.bgCell(y, x).*);
         }
     }
-    // And the cursor row should have a capacity of 1 and also be empty.
-    try testing.expect(c.fg_rows[0].capacity == 1);
+    // And the cursor row should have room for a cursor and its shadow, and
+    // also be empty.
+    try testing.expect(c.fg_rows[0].capacity == 2);
     try testing.expect(c.fg_rows[0].items.len == 0);
 
     // Add some contents.
@@ -397,19 +403,28 @@ test Contents {
         .grid_pos = .{ 2, 3 },
         .color = .{ 0, 0, 0, 1 },
     };
-    c.setCursor(cursor_cell, .block);
+    c.setCursor(cursor_cell, .block, null);
     try testing.expectEqual(cursor_cell, c.fg_rows[0].items[0]);
     try testing.expectEqual(cursor_cell, c.getCursorGlyph().?);
 
     // And remove it.
-    c.setCursor(null, null);
+    c.setCursor(null, null, null);
     try testing.expectEqual(0, c.fg_rows[0].items.len);
     try testing.expect(c.getCursorGlyph() == null);
 
     // Add a hollow cursor.
-    c.setCursor(cursor_cell, .block_hollow);
+    c.setCursor(cursor_cell, .block_hollow, null);
     try testing.expectEqual(cursor_cell, c.fg_rows[rows + 1].items[0]);
     try testing.expectEqual(cursor_cell, c.getCursorGlyph().?);
+
+    // A shadow is drawn first, and is never taken for the cursor.
+    var shadow = cursor_cell;
+    shadow.color = .{ 9, 9, 9, 9 };
+    for ([_]renderer.CursorStyle{ .block, .corners }) |style| {
+        c.setCursor(cursor_cell, style, shadow);
+        try testing.expectEqual(shadow, c.fg_rows[0].items[0]);
+        try testing.expectEqual(cursor_cell, c.getCursorGlyph().?);
+    }
 }
 
 test "Contents resize grows and shrinks" {
@@ -427,7 +442,7 @@ test "Contents resize grows and shrinks" {
     };
     try c.add(alloc, .text, cell);
     c.bgCell(1, 1).* = .{ 0, 0, 0, 1 };
-    c.setCursor(cell, .bar);
+    c.setCursor(cell, .bar, null);
 
     try c.resize(alloc, .{ .rows = 3, .columns = 4 });
     try testing.expectEqual(.{ 0, 0, 0, 0 }, c.bgCell(1, 1).*);
@@ -528,7 +543,7 @@ test "Contents with zero-sized screen" {
     var c: Contents = .{};
     defer c.deinit(alloc);
 
-    c.setCursor(null, null);
+    c.setCursor(null, null, null);
     try testing.expect(c.getCursorGlyph() == null);
 }
 

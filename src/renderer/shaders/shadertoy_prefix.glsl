@@ -21,6 +21,7 @@ layout(binding = 1, std140) uniform Globals {
     uniform float iTimeCursorChange;
     uniform float iTimeFocus;
     uniform int iFocus;
+    uniform float iCursorRadius;
     uniform vec3  iPalette[256];
     uniform vec3  iBackgroundColor;
     uniform vec3  iForegroundColor;
@@ -35,6 +36,8 @@ layout(binding = 1, std140) uniform Globals {
 #define CURSORSTYLE_BAR          2
 #define CURSORSTYLE_UNDERLINE    3
 #define CURSORSTYLE_LOCK         4
+#define CURSORSTYLE_CORNERS      6
+#define CURSORSTYLE_IBEAM        7
 
 layout(binding = 0) uniform sampler2D iChannel0;
 

@@ -78,6 +78,8 @@ enums:
     1: block
     2: underline
     3: block_hollow
+    4: corners
+    5: ibeam
   status_display:
     0: main
     1: status_line

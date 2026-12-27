@@ -1314,6 +1314,8 @@ test "native enum values used by the SCREEN format" {
         .block,
         .underline,
         .block_hollow,
+        .corners,
+        .ibeam,
     };
     for (cursor_styles, 0..) |value, expected| {
         try std.testing.expectEqual(
@@ -1513,7 +1515,7 @@ test "header decoding rejects structural values" {
 test "header decoding normalizes unknown semantic values" {
     var fixture: [Header.len]u8 = @splat(0);
 
-    fixture[16] = 4; // Unknown cursor style.
+    fixture[16] = 0xFF; // Unknown cursor style.
     fixture[17] = 0xFF; // Known flags, unknown semantic value, reserved bits.
     fixture[18] = 3; // Unknown cursor foreground color kind.
     fixture[39] = 0xD0; // Invalid single shift plus a reserved bit.

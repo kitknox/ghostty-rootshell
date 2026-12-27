@@ -1,5 +1,6 @@
 const std = @import("std");
 const terminal = @import("../terminal/main.zig");
+const configpkg = @import("../config.zig");
 
 /// Available cursor styles for drawing that renderers must support.
 /// This is a superset of terminal cursor styles since the renderer supports
@@ -15,6 +16,10 @@ pub const Style = enum {
     lock,
     rootshell,
 
+    // ROOTSHELL-CURSOR: drawn by the shader, see cursor_shape.zig.
+    corners,
+    ibeam,
+
     /// Create a cursor style from the terminal style request.
     pub fn fromTerminal(term: terminal.CursorStyle) Style {
         return switch (term) {
@@ -22,6 +27,8 @@ pub const Style = enum {
             .block => .block,
             .block_hollow => .block_hollow,
             .underline => .underline,
+            .corners => .corners,
+            .ibeam => .ibeam,
         };
     }
 };
@@ -30,6 +37,12 @@ pub const StyleOptions = struct {
     preedit: bool = false,
     focused: bool = false,
     blink_visible: bool = false,
+
+    /// ROOTSHELL-CURSOR: what an unfocused cursor looks like.
+    unfocused: configpkg.CursorStyleUnfocused = .hollow,
+
+    /// ROOTSHELL-CURSOR: draw this whatever shape the program asked for.
+    locked: ?terminal.CursorStyle = null,
 };
 
 /// Returns the cursor style to use for the current render state or null
@@ -56,16 +69,22 @@ pub fn style(
     // If the cursor is explicitly not visible by terminal mode, we don't render.
     if (!state.cursor.visible) return null;
 
-    // If we're not focused, our cursor is always visible so that
-    // we can show the hollow box.
-    if (!opts.focused) return .block_hollow;
+    const visual: Style = .fromTerminal(opts.locked orelse state.cursor.visual_style);
+
+    // An unfocused cursor doesn't blink.
+    if (!opts.focused) return switch (opts.unfocused) {
+        .hollow => .block_hollow,
+        .faded => visual,
+        .underline => .underline,
+        .hidden => null,
+    };
 
     // If the cursor is blinking and our blink state is not visible,
     // then we don't show the cursor.
     if (state.cursor.blinking and !opts.blink_visible) return null;
 
     // Otherwise, we use whatever style the terminal wants.
-    return .fromTerminal(state.cursor.visual_style);
+    return visual;
 }
 
 test "cursor: default uses configured style" {
@@ -156,4 +175,26 @@ test "cursor: always block with preedit" {
     try testing.expect(style(&state, .{ .preedit = true, .focused = true, .blink_visible = false }) == null);
     try testing.expect(style(&state, .{ .preedit = true, .focused = true, .blink_visible = true }) == null);
     try testing.expect(style(&state, .{ .preedit = true, .focused = false, .blink_visible = true }) == null);
+}
+
+test "cursor: unfocused and locked styles" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 10, .rows = 10 });
+    defer term.deinit(alloc);
+
+    term.screens.active.cursor.cursor_style = .bar;
+    term.modes.set(.cursor_blinking, true);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &term);
+
+    try testing.expect(style(&state, .{ .unfocused = .faded }) == .bar);
+    try testing.expect(style(&state, .{ .unfocused = .underline }) == .underline);
+    try testing.expect(style(&state, .{ .unfocused = .hidden }) == null);
+    try testing.expect(style(&state, .{ .focused = true, .blink_visible = true, .locked = .corners }) == .corners);
+    try testing.expect(style(&state, .{ .unfocused = .faded, .locked = .ibeam }) == .ibeam);
+    try testing.expect(style(&state, .{ .focused = true, .blink_visible = false, .locked = .ibeam }) == null);
 }

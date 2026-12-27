@@ -364,6 +364,12 @@ typedef enum GHOSTTY_ENUM_TYPED {
 
   /** Hollow block cursor. */
   GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW = 3,
+
+  /** Brackets at the corners of the cell. */
+  GHOSTTY_CURSOR_STYLE_CORNERS = 4,
+
+  /** Bar cursor with serifs. */
+  GHOSTTY_CURSOR_STYLE_IBEAM = 5,
   GHOSTTY_CURSOR_STYLE_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyCursorStyle;
 

@@ -22,6 +22,13 @@ struct Uniforms {
   ushort2 cursor_pos;
   uchar4 cursor_color;
   uchar4 bg_color;
+  float4 cursor_rect;
+  float cursor_radius;
+  float cursor_thickness;
+  float cursor_shadow;
+  uint cursor_shape;
+  uint cursor_line_row;
+  uchar4 cursor_line_color;
   bool cursor_wide;
   bool use_display_p3;
   bool use_linear_blending;
@@ -513,6 +520,16 @@ fragment float4 cell_bg_fragment(
 
   float4 bg = float4(0.0);
 
+  // ROOTSHELL-CURSOR: tint the cursor's row from edge to edge.
+  if (grid_pos.y >= 0 && uint(grid_pos.y) == uniforms.cursor_line_row) {
+    bg = load_color(
+      uniforms.cursor_line_color,
+      uniforms.use_display_p3,
+      uniforms.use_linear_blending
+    );
+    bg.rgb = apply_brightness(bg.rgb, bg.a, uniforms.brightness_gain);
+  }
+
   // Clamp x position, extends edge bg colors in to padding on sides.
   if (grid_pos.x < 0) {
     if (uniforms.padding_extend & EXTEND_LEFT) {
@@ -560,7 +577,62 @@ fragment float4 cell_bg_fragment(
   );
   // HDR brightness boost (tone-curve rgb only; no-op at gain 1.0).
   color.rgb = apply_brightness(color.rgb, color.a, uniforms.brightness_gain);
-  return color;
+  // ROOTSHELL-CURSOR: a cell's own background covers the tint.
+  return color.a > 0.0 ? color : bg;
+}
+
+//-------------------------------------------------------------------
+// Cursor Shapes
+//-------------------------------------------------------------------
+#pragma mark - Cursor Shapes
+
+// ROOTSHELL-CURSOR: must match Shape in cursor_shape.zig.
+enum CursorShape : uint {
+  CURSOR_SHAPE_NONE = 0u,
+  CURSOR_SHAPE_FILL = 1u,
+  CURSOR_SHAPE_OUTLINE = 2u,
+  CURSOR_SHAPE_CORNERS = 3u,
+  CURSOR_SHAPE_IBEAM = 4u,
+};
+
+// Signed distance to a rounded box centered on the origin.
+float rounded_box_distance(float2 p, float2 half_size, float radius) {
+  float r = min(radius, min(half_size.x, half_size.y));
+  float2 q = abs(p) - half_size + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Signed distance to the cursor, in pixels, from a point on the grid.
+float cursor_distance(float2 point, constant Uniforms& uniforms) {
+  float2 half_size = uniforms.cursor_rect.zw * 0.5;
+  float2 p = point - uniforms.cursor_rect.xy - half_size;
+  float thickness = uniforms.cursor_thickness;
+
+  if (uniforms.cursor_shape == CURSOR_SHAPE_IBEAM) {
+    float half_t = thickness * 0.5;
+    float stem = rounded_box_distance(p, float2(half_t, half_size.y), uniforms.cursor_radius);
+    float2 serif = float2(p.x, abs(p.y) - half_size.y + half_t);
+    return min(stem, rounded_box_distance(serif, float2(half_size.x, half_t), uniforms.cursor_radius));
+  }
+
+  float d = rounded_box_distance(p, half_size, uniforms.cursor_radius);
+  if (uniforms.cursor_shape == CURSOR_SHAPE_FILL) return d;
+
+  // An outline, inside the rect.
+  d = max(d, -(d + thickness));
+  if (uniforms.cursor_shape == CURSOR_SHAPE_CORNERS) {
+    // Cut the middle out of every side. The arms stay longer than they are
+    // thick, or they would not read as brackets.
+    float2 arm = max(thickness * 1.75, round(uniforms.cell_size * float2(0.32, 0.22)));
+    float2 gap = max(half_size - arm, 1.0) - abs(p);
+    d = max(d, max(gap.x, gap.y));
+  }
+  return d;
+}
+
+// How much of a pixel the cursor covers.
+float cursor_coverage(float2 point, constant Uniforms& uniforms) {
+  return clamp(0.5 - cursor_distance(point, uniforms), 0.0, 1.0);
 }
 
 //-------------------------------------------------------------------
@@ -571,6 +643,8 @@ fragment float4 cell_bg_fragment(
 enum CellTextAtlas : uint8_t {
   ATLAS_GRAYSCALE = 0u,
   ATLAS_COLOR = 1u,
+  // ROOTSHELL-CURSOR: drawn from the uniforms.
+  ATLAS_CURSOR = 2u,
 };
 
 // We use a packed struct of bools for misc properties of the glyph.
@@ -579,6 +653,8 @@ enum CellTextBools : uint8_t {
   NO_MIN_CONTRAST = 1u,
   // This is the cursor glyph.
   IS_CURSOR_GLYPH = 2u,
+  // ROOTSHELL-CURSOR: the soft shadow behind the cursor.
+  IS_CURSOR_SHADOW = 4u,
 };
 
 struct CellTextVertexIn {
@@ -610,6 +686,12 @@ struct CellTextVertexOut {
   float4 color [[flat]];
   float4 bg_color [[flat]];
   float2 tex_coord;
+  // ROOTSHELL-CURSOR: pixels from the top left of the grid.
+  float2 grid_point;
+  // The color of a glyph where a drawn cursor doesn't cover it.
+  float4 uncovered_color [[flat]];
+  bool under_cursor [[flat]];
+  bool shadow [[flat]];
 };
 
 vertex CellTextVertexOut cell_text_vertex(
@@ -677,6 +759,9 @@ vertex CellTextVertexOut cell_text_vertex(
   // Calculate the final position of the cell which uses our glyph size
   // and glyph offset to create the correct bounding box for the glyph.
   cell_pos = cell_pos + size * corner + offset;
+  out.grid_point = cell_pos + float2(0.0, uniforms.smooth_scroll_offset);
+  out.under_cursor = false;
+  out.shadow = (in.bools & IS_CURSOR_SHADOW) != 0;
   out.position =
       uniforms.projection_matrix * float4(cell_pos.x, cell_pos.y, 0.0f, 1.0f);
 
@@ -724,7 +809,10 @@ vertex CellTextVertexOut cell_text_vertex(
 
   // If this cell is the cursor cell, but we're not processing
   // the cursor glyph itself, then we need to change the color.
+  out.uncovered_color = out.color;
   if ((in.bools & IS_CURSOR_GLYPH) == 0 && is_cursor_pos) {
+    // ROOTSHELL-CURSOR: only where a rounded cursor covers the glyph.
+    out.under_cursor = uniforms.cursor_shape == CURSOR_SHAPE_FILL;
     out.color = load_color(
       uniforms.cursor_color,
       uniforms.use_display_p3,
@@ -752,6 +840,9 @@ fragment float4 cell_text_fragment(
     case ATLAS_GRAYSCALE: {
       // Our input color is always linear.
       float4 color = in.color;
+      if (in.under_cursor) {
+        color = mix(in.uncovered_color, color, cursor_coverage(in.grid_point, uniforms));
+      }
 
       // If we're not doing linear blending, then we need to
       // re-apply the gamma encoding to our color manually.
@@ -799,6 +890,29 @@ fragment float4 cell_text_fragment(
       // HDR brightness boost (tone-curve rgb only; no-op at gain 1.0).
       color.rgb = apply_brightness(color.rgb, color.a, uniforms.brightness_gain);
 
+      return color;
+    }
+
+    // ROOTSHELL-CURSOR
+    case ATLAS_CURSOR: {
+      float4 color = in.color;
+      if (!uniforms.use_linear_blending && color.a > 0.0) {
+        color.rgb /= color.a;
+        color = unlinearize(color);
+        color.rgb *= color.a;
+      }
+
+      if (in.shadow) {
+        float d = cursor_distance(in.grid_point, uniforms);
+        float reach = max(uniforms.cursor_shadow, 1.0);
+        float falloff = 1.0 - smoothstep(0.0, reach, d);
+        // Leave the cursor itself out, or it would tint a translucent one.
+        color *= falloff * falloff * clamp(d + 0.5, 0.0, 1.0);
+      } else {
+        color *= cursor_coverage(in.grid_point, uniforms);
+      }
+
+      color.rgb = apply_brightness(color.rgb, color.a, uniforms.brightness_gain);
       return color;
     }
 

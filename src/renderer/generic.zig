@@ -17,6 +17,7 @@ const redactpkg = @import("redact.zig");
 const perfpkg = @import("perf.zig");
 const damagepkg = @import("damage.zig");
 const contrast = @import("contrast.zig");
+const cursor_shape = @import("cursor_shape.zig");
 const cellpkg = @import("cell.zig");
 const noMinContrast = cellpkg.noMinContrast;
 const constraintWidth = cellpkg.constraintWidth;
@@ -769,6 +770,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_opacity: f64,
             cursor_text: ?configpkg.Config.TerminalColor,
             cursor_blink_mode: configpkg.CursorBlinkMode,
+            // ROOTSHELL-CURSOR
+            cursor_style: terminal.CursorStyle,
+            cursor_style_lock: bool,
+            cursor_style_unfocused: configpkg.CursorStyleUnfocused,
+            cursor_corner_radius: f64,
+            cursor_thickness_adjust: ?font.Metrics.Modifier,
+            cursor_shadow: bool,
+            cursor_line: bool,
+            cursor_auto_contrast: bool,
             background: terminal.color.RGB,
             background_opacity: f64,
             background_opacity_cells: bool,
@@ -844,6 +854,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .cursor_text = config.@"cursor-text",
                     .cursor_opacity = @max(0, @min(1, config.@"cursor-opacity")),
                     .cursor_blink_mode = config.@"cursor-blink-mode",
+                    .cursor_style = config.@"cursor-style",
+                    .cursor_style_lock = config.@"cursor-style-lock",
+                    .cursor_style_unfocused = config.@"cursor-style-unfocused",
+                    .cursor_corner_radius = @max(0, @min(1, config.@"cursor-corner-radius")),
+                    .cursor_thickness_adjust = config.@"adjust-cursor-thickness",
+                    .cursor_shadow = config.@"cursor-shadow",
+                    .cursor_line = config.@"cursor-line",
+                    .cursor_auto_contrast = config.@"cursor-auto-contrast",
 
                     .background = config.background.toTerminalRGB(),
                     .foreground = config.foreground.toTerminalRGB(),
@@ -1006,6 +1024,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .cursor_change_time = 0,
                     .time_focus = 0,
                     .focus = 1, // assume focused initially
+                    .cursor_radius = 0,
                     .palette = @splat(@splat(0)),
                     .background_color = @splat(0),
                     .foreground_color = @splat(0),
@@ -2450,10 +2469,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .preedit = critical.preedit != null,
                     .focused = self.focused,
                     .blink_visible = cursor_blink_visible,
+                    .unfocused = self.config.cursor_style_unfocused,
+                    .locked = if (self.config.cursor_style_lock) self.config.cursor_style else null,
                 });
 
-                // Rootshell blink mode overrides cursor shape to # symbol
-                if (cursor_style != null and self.config.cursor_blink_mode == .rootshell) {
+                // Rootshell blink mode overrides cursor shape to # symbol,
+                // but not an inactive cursor with a shape of its own.
+                const keeps_shape = self.focused or self.config.cursor_style_unfocused == .faded;
+                if (cursor_style != null and keeps_shape and
+                    self.config.cursor_blink_mode == .rootshell)
+                {
                     cursor_style = .rootshell;
                 }
 
@@ -2803,7 +2828,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Keep the scratch textures for the next move, but draw straight
             // into the target whenever the effect has nothing to contribute.
             const shader_state: ?*CustomShaderState = if (self.has_custom_shaders and
-                cursorEffectNeedsPass(self.cursor_effect, scrolling, self.cursor_animation_active))
+                cursorEffectNeedsPass(
+                    self.cursor_effect,
+                    scrolling or self.inactiveCursorHidden(),
+                    self.cursor_animation_active,
+                ))
                 &frame.custom_shader_state.?
             else
                 null;
@@ -3269,6 +3298,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 u.cursor_pos = .{ 0, 0 };
                 u.cursor_color = .{ 0, 0, 0, 0 };
                 u.bools.cursor_wide = false;
+                if (comptime has_drawn_cursor) {
+                    u.cursor_rect = @splat(0);
+                    u.cursor_radius = 0;
+                    u.cursor_thickness = 0;
+                    u.cursor_shadow = 0;
+                    u.cursor_shape = 0;
+                    u.cursor_line_row = 0;
+                    u.cursor_line_color = @splat(0);
+                }
             }
             return std.meta.eql(x, y);
         }
@@ -3738,15 +3776,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 1.0,
             };
 
-            // Cursor color
-            if (colors.cursor) |cursor_color| {
-                uniforms.cursor_color = .{
-                    @as(f32, @floatFromInt(cursor_color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_color.b)) / 255.0,
-                    1.0,
-                };
-            }
+            // Cursor color. Always set, or it would keep the last one when the
+            // cursor starts to follow the text.
+            uniforms.cursor_color = shaderColor(
+                if (colors.cursor) |c|
+                    .{ .color = .{ .r = c.r, .g = c.g, .b = c.b } }
+                else
+                    self.config.cursor_color orelse .@"cell-foreground",
+                colors.foreground,
+                colors.background,
+            );
 
             // NOTE: the following could be optimized to follow a change in
             // config for a slight optimization however this is only 12 bytes
@@ -3754,41 +3793,59 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Cursor text color
             if (self.config.cursor_text) |cursor_text| {
-                uniforms.cursor_text = .{
-                    @as(f32, @floatFromInt(cursor_text.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(cursor_text.color.b)) / 255.0,
-                    1.0,
-                };
+                uniforms.cursor_text = shaderColor(cursor_text, colors.foreground, colors.background);
             }
 
             // Selection background color
             if (self.config.selection_background) |selection_bg| {
-                uniforms.selection_background_color = .{
-                    @as(f32, @floatFromInt(selection_bg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_bg.color.b)) / 255.0,
-                    1.0,
-                };
+                uniforms.selection_background_color = shaderColor(selection_bg, colors.foreground, colors.background);
             }
 
             // Selection foreground color
             if (self.config.selection_foreground) |selection_fg| {
-                uniforms.selection_foreground_color = .{
-                    @as(f32, @floatFromInt(selection_fg.color.r)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.g)) / 255.0,
-                    @as(f32, @floatFromInt(selection_fg.color.b)) / 255.0,
-                    1.0,
-                };
+                uniforms.selection_foreground_color = shaderColor(selection_fg, colors.foreground, colors.background);
             }
 
             // Cursor visibility
             uniforms.cursor_visible = @intFromBool(self.terminal_state.cursor.visible);
 
             // Cursor style
-            const cursor_style: renderer.CursorStyle = .fromTerminal(self.terminal_state.cursor.visual_style);
+            const cursor_style: renderer.CursorStyle = .fromTerminal(
+                if (self.config.cursor_style_lock)
+                    self.config.cursor_style
+                else
+                    self.terminal_state.cursor.visual_style,
+            );
             uniforms.previous_cursor_style = uniforms.current_cursor_style;
             uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
+        }
+
+        /// ROOTSHELL-CURSOR: whether the inactive style leaves no cursor to
+        /// draw. A password lock still shows.
+        fn inactiveCursorHidden(self: *Self) bool {
+            return !self.focused and
+                self.config.cursor_style_unfocused == .hidden and
+                self.cells.getCursorGlyph() == null;
+        }
+
+        /// ROOTSHELL-CURSOR: a configured color for custom shaders, which have
+        /// no cell to follow. The colors that follow one get the defaults.
+        fn shaderColor(
+            color: configpkg.Config.TerminalColor,
+            foreground: terminal.color.RGB,
+            background: terminal.color.RGB,
+        ) [4]f32 {
+            const rgb = switch (color) {
+                .color => |c| c.toTerminalRGB(),
+                .@"cell-foreground" => foreground,
+                .@"cell-background" => background,
+            };
+            return .{
+                @as(f32, @floatFromInt(rgb.r)) / 255.0,
+                @as(f32, @floatFromInt(rgb.g)) / 255.0,
+                @as(f32, @floatFromInt(rgb.b)) / 255.0,
+                1.0,
+            };
         }
 
         /// Rebase without scheduling a trail. A pending animation still
@@ -3843,7 +3900,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 0,
             };
 
-            const suppress_trail = scrolling and self.cursor_effect != .none;
+            // ROOTSHELL-CURSOR: effects must not outlive a cursor that the
+            // inactive style hides, nor trail from where it was afterwards.
+            const cursor_hidden = self.inactiveCursorHidden();
+            const suppress_trail = cursor_hidden or (scrolling and self.cursor_effect != .none);
             if (self.cells.getCursorGlyph()) |cursor| {
                 const cursor_width: f32 = @floatFromInt(cursor.glyph_size[0]);
                 const cursor_height: f32 = @floatFromInt(cursor.glyph_size[1]);
@@ -3902,6 +3962,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @as(f32, @floatFromInt(cursor.color[3])) / 255.0,
                 };
 
+                // With the rect, which outlives the glyph while it blinks off.
+                if (comptime has_drawn_cursor) uniforms.cursor_radius = self.uniforms.cursor_radius;
+
                 const moved = !std.meta.eql(new_cursor, uniforms.current_cursor);
                 const color_changed = !std.meta.eql(cursor_color, uniforms.current_cursor_color);
                 if (moved or color_changed) {
@@ -3913,7 +3976,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 if (moved or (self.cursor_effect == .none and color_changed)) {
                     uniforms.previous_cursor = uniforms.current_cursor;
                     uniforms.current_cursor = new_cursor;
-                    const has_origin = self.cursor_effect == .none or uniforms.previous_cursor[3] > 0;
+                    const has_origin = uniforms.previous_cursor[3] > 0;
                     if (!suppress_trail and has_origin and
                         cursorAnimationMayStart(self.config.custom_shader_animation, self.focused))
                     {
@@ -4172,10 +4235,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             }
 
+            self.updateCursorLine();
+
             // Setup our cursor rendering information.
             cursor: {
                 // Clear our cursor by default.
-                self.cells.setCursor(null, null);
+                self.cells.setCursor(null, null, null);
+                self.resetDrawnCursor();
                 self.uniforms.cursor_pos = .{
                     std.math.maxInt(u16),
                     std.math.maxInt(u16),
@@ -4202,7 +4268,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const style = cursor_style_ orelse break :cursor;
 
                 // Determine the cursor color.
-                const cursor_color = cursor_color: {
+                const wanted_color = cursor_color: {
                     // If an explicit cursor color was set by OSC 12, use that.
                     if (state.colors.cursor) |v| break :cursor_color v;
 
@@ -4240,6 +4306,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :cursor_color state.colors.foreground;
                 };
 
+                // ROOTSHELL-CURSOR: one that would vanish takes the color of
+                // the text instead, and the text the color of the cell.
+                const visible: ?VisibleCursor = if (self.config.cursor_auto_contrast)
+                    self.visibleCursor(wanted_color, cursor_style, vp_start + cursor_vp.y, cursor_vp.x)
+                else
+                    null;
+                const cursor_color = if (visible) |v| v.cursor else wanted_color;
+
                 self.addCursor(
                     &state.cursor,
                     style,
@@ -4247,7 +4321,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
 
                 // If the cursor is visible then we set our uniforms.
-                if (style == .block) {
+                // ROOTSHELL-CURSOR: a faded one is too faint to read inverted
+                // text on.
+                if (style == .block and self.focused) {
                     const wide = state.cursor.cell.wide;
 
                     self.uniforms.cursor_pos = .{
@@ -4266,7 +4342,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .wide, .spacer_tail => true,
                     };
 
-                    const uniform_color = if (self.config.cursor_text) |txt| blk: {
+                    const uniform_color = if (visible) |v| v.text else if (self.config.cursor_text) |txt| blk: {
                         // If cursor-text is set, then compute the correct color.
                         // Otherwise, use the background color.
                         if (txt == .color) {
@@ -4447,6 +4523,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const print = self.row_prints[pos[1]];
                 lo = @min(lo, @as(usize, pos[1]) -| print.above);
                 hi = @max(hi, @as(usize, pos[1]) + print.below);
+            }
+
+            // ROOTSHELL-CURSOR: its cells and row cover everything these draw.
+            if (comptime has_drawn_cursor) {
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_rect));
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_radius));
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_thickness));
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_shadow));
+                hasher.update(std.mem.asBytes(&self.uniforms.cursor_shape));
+                const line = self.uniforms.cursor_line_row;
+                if (line < rows) {
+                    hasher.update(std.mem.asBytes(&line));
+                    hasher.update(std.mem.asBytes(&self.uniforms.cursor_line_color));
+                    lo = @min(lo, line);
+                    hi = @max(hi, line);
+                }
             }
 
             return .{
@@ -5116,22 +5208,64 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :cell .{ true, cursor_vp.x - 1 };
             };
 
-            const alpha: u8 = if (!self.focused) 255 else alpha: {
+            const alpha: u8 = if (!self.focused) switch (self.config.cursor_style_unfocused) {
+                .hollow, .underline, .hidden => 255,
+                .faded => self.blendAlpha(
+                    cursor_color,
+                    self.terminal_state.colors.background,
+                    self.config.cursor_opacity * 0.45,
+                ),
+            } else alpha: {
                 const base = 255.0 * self.config.cursor_opacity;
                 const effective = base * self.cursor_blink_alpha;
                 break :alpha @intFromFloat(@ceil(effective));
             };
+
+            // ROOTSHELL-CURSOR: draw rounded cursors, the shapes with no
+            // sprite, and shadows without the font atlas.
+            var shadow: ?shaderpkg.CellText = null;
+            if (comptime has_drawn_cursor) {
+                if (cursor_shape.geometry(cursor_style, .{
+                    .metrics = self.grid_metrics,
+                    .wide = wide,
+                    .roundness = self.config.cursor_corner_radius,
+                    .thickness_adjust = self.config.cursor_thickness_adjust,
+                    .space_left = x * self.grid_metrics.cell_width + self.size.padding.left,
+                })) |g| {
+                    const grid_pos: [2]u16 = .{ x, @intCast(self.terminal_state.viewportStart() + cursor_vp.y) };
+                    if (g.drawn or self.config.cursor_shadow) self.setDrawnCursor(g, grid_pos);
+                    if (self.config.cursor_shadow) shadow = self.drawnCursorCell(
+                        g,
+                        grid_pos,
+                        self.cursorShadowReach(),
+                        shadowColor(cursor_color, alpha),
+                    );
+                    if (g.drawn) {
+                        var cell = self.drawnCursorCell(
+                            g,
+                            grid_pos,
+                            0,
+                            .{ cursor_color.r, cursor_color.g, cursor_color.b, alpha },
+                        );
+                        cell.bools = .{ .is_cursor_glyph = true };
+                        self.cells.setCursor(cell, cursor_style, shadow);
+                        return;
+                    }
+                }
+            }
 
             const render = switch (cursor_style) {
                 .block,
                 .block_hollow,
                 .bar,
                 .underline,
+                .corners,
+                .ibeam,
                 => render: {
                     const sprite: font.Sprite = switch (cursor_style) {
                         .block => .cursor_rect,
-                        .block_hollow => .cursor_hollow_rect,
-                        .bar => .cursor_bar,
+                        .block_hollow, .corners => .cursor_hollow_rect,
+                        .bar, .ibeam => .cursor_bar,
                         .underline => .cursor_underline,
                         .lock, .rootshell => unreachable,
                     };
@@ -5198,7 +5332,174 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @intCast(render.glyph.offset_x),
                     @intCast(render.glyph.offset_y),
                 },
-            }, cursor_style);
+            }, cursor_style, shadow);
+        }
+
+        /// ROOTSHELL-CURSOR: whether the graphics API's shaders can draw the
+        /// cursor from its geometry. Others fall back to the font's sprites.
+        const has_drawn_cursor = @hasField(shaderpkg.Uniforms, "cursor_shape");
+
+        /// Clears everything the shader draws for the cursor.
+        fn resetDrawnCursor(self: *Self) void {
+            if (comptime !has_drawn_cursor) return;
+            self.uniforms.cursor_rect = @splat(0);
+            self.uniforms.cursor_radius = 0;
+            self.uniforms.cursor_thickness = 0;
+            self.uniforms.cursor_shadow = 0;
+            self.uniforms.cursor_shape = 0;
+        }
+
+        fn setDrawnCursor(self: *Self, g: cursor_shape.Geometry, grid_pos: [2]u16) void {
+            const left = @as(i64, grid_pos[0]) * self.grid_metrics.cell_width + g.x;
+            const top = @as(i64, grid_pos[1]) * self.grid_metrics.cell_height + g.y;
+            self.uniforms.cursor_rect = .{
+                @floatFromInt(left),
+                @floatFromInt(top),
+                @floatFromInt(g.width),
+                @floatFromInt(g.height),
+            };
+            self.uniforms.cursor_radius = g.radius;
+            self.uniforms.cursor_thickness = @floatFromInt(g.thickness);
+            self.uniforms.cursor_shadow = @floatFromInt(self.cursorShadowReach());
+            self.uniforms.cursor_shape = @backingInt(g.shape);
+        }
+
+        fn cursorShadowReach(self: *const Self) u32 {
+            return @max(3, self.grid_metrics.cell_height / 6);
+        }
+
+        /// The quad for the cursor, grown by `reach` on every side.
+        fn drawnCursorCell(
+            self: *const Self,
+            g: cursor_shape.Geometry,
+            grid_pos: [2]u16,
+            reach: u32,
+            color: [4]u8,
+        ) shaderpkg.CellText {
+            const grow: i32 = @intCast(reach);
+            return .{
+                .atlas = .cursor,
+                .bools = .{
+                    .no_min_contrast = true,
+                    .is_cursor_glyph = true,
+                    .is_cursor_shadow = true,
+                },
+                .grid_pos = grid_pos,
+                .color = color,
+                .glyph_size = .{ g.width + 2 * reach, g.height + 2 * reach },
+                .bearings = .{
+                    @intCast(g.x - grow),
+                    @intCast(@as(i32, @intCast(self.grid_metrics.cell_height)) - g.y + grow),
+                },
+            };
+        }
+
+        fn shadowColor(cursor: terminal.color.RGB, alpha: u8) [4]u8 {
+            const v: u8 = if (cursor.perceivedLuminance() > 0.5) 0 else 255;
+            return .{ v, v, v, @intCast(@as(u16, alpha) * 7 / 10) };
+        }
+
+        /// ROOTSHELL-CURSOR: a cursor color closer to its background than this
+        /// contrast ratio is hard to find.
+        const min_cursor_contrast = 1.8;
+
+        const VisibleCursor = struct {
+            cursor: terminal.color.RGB,
+            text: terminal.color.RGB,
+        };
+
+        /// ROOTSHELL-CURSOR: colors for a cursor that can be seen on the
+        /// cell it is on, or null if `wanted` already can.
+        fn visibleCursor(
+            self: *Self,
+            wanted: terminal.color.RGB,
+            style: terminal.Style,
+            row: usize,
+            col: usize,
+        ) ?VisibleCursor {
+            const state = &self.terminal_state;
+
+            // What the row was built with, which knows about the selection
+            // and search matches. Cells without a background are clear.
+            const cell_bg = self.cells.bgCell(row, col).*;
+            const bg: terminal.color.RGB = if (cell_bg[3] == 0)
+                state.colors.background
+            else
+                .{ .r = cell_bg[0], .g = cell_bg[1], .b = cell_bg[2] };
+
+            const style_fg = style.fg(.{
+                .default = state.colors.foreground,
+                .palette = &state.colors.palette,
+                .bold = self.config.bold_color,
+            });
+            const fg = if (style.flags.inverse)
+                style.bg(&state.cursor.cell, &state.colors.palette) orelse state.colors.background
+            else
+                style_fg;
+
+            if (wanted.contrast(bg) >= min_cursor_contrast) return null;
+            if (fg.contrast(bg) >= min_cursor_contrast) return .{ .cursor = fg, .text = bg };
+
+            // Neither shows, as on hidden or selected text: whichever of black
+            // and white stands out.
+            const black: terminal.color.RGB = .{ .r = 0, .g = 0, .b = 0 };
+            const white: terminal.color.RGB = .{ .r = 255, .g = 255, .b = 255 };
+            return .{
+                .cursor = if (black.contrast(bg) > white.contrast(bg)) black else white,
+                .text = bg,
+            };
+        }
+
+        /// ROOTSHELL-CURSOR: choose the row to tint, whether or not the
+        /// cursor is in its visible blink phase.
+        fn updateCursorLine(self: *Self) void {
+            if (comptime !has_drawn_cursor) return;
+            const state = &self.terminal_state;
+            self.uniforms.cursor_line_row = std.math.maxInt(u32);
+            self.uniforms.cursor_line_color = @splat(0);
+
+            if (!self.config.cursor_line or !self.focused) return;
+            if (state.screen != .primary or !state.cursor.visible) return;
+            const cursor_vp = state.cursor.viewport orelse return;
+
+            const cursor_color = state.colors.cursor orelse color: {
+                if (self.config.cursor_color) |c| {
+                    if (c.toTerminalRGB()) |rgb| break :color rgb;
+                }
+                break :color state.colors.foreground;
+            };
+            self.uniforms.cursor_line_row = @intCast(state.viewportStart() + cursor_vp.y);
+
+            // Most of the way to the background already, so that the alpha is
+            // large enough to be exact in 8 bits.
+            const background = state.colors.background;
+            // A tint in the background's own color would not show.
+            const color = if (cursor_color.contrast(background) < min_cursor_contrast)
+                state.colors.foreground
+            else
+                cursor_color;
+            const tint = cursor_shape.mix(color, background, 0.35);
+            self.uniforms.cursor_line_color = .{
+                tint.r,
+                tint.g,
+                tint.b,
+                self.blendAlpha(tint, background, 0.25),
+            };
+        }
+
+        /// ROOTSHELL-CURSOR: an alpha that looks the same whichever way the
+        /// target blends.
+        fn blendAlpha(
+            self: *const Self,
+            over: terminal.color.RGB,
+            under: terminal.color.RGB,
+            amount: f64,
+        ) u8 {
+            const alpha = if (self.uniforms.bools.use_linear_blending)
+                cursor_shape.linearAlpha(over, under, amount)
+            else
+                amount;
+            return @intFromFloat(@round(255.0 * alpha));
         }
 
         fn addPreeditCell(

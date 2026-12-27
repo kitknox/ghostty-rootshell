@@ -1359,7 +1359,7 @@ test "TERMINAL header decoding normalizes semantic values" {
     fixture[21] = 2;
     fixture[22] = 0;
     fixture[29] = 2;
-    fixture[30] = 4;
+    fixture[30] = 0xFF;
     fixture[31] = 3;
     fixture[32] = 3;
     fixture[33] = 2;

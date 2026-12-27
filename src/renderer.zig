@@ -70,6 +70,7 @@ test {
     _ = Renderer;
 
     _ = cursor;
+    _ = @import("renderer/cursor_shape.zig");
     _ = message;
     _ = predict;
     _ = presentation;

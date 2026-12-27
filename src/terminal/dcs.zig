@@ -623,9 +623,9 @@ pub const Command = union(enum) {
                 .decscusr => {
                     const blink = t.modes.get(.cursor_blinking);
                     const style: u8 = switch (t.screens.active.cursor.cursor_style) {
-                        .block, .block_hollow => if (blink) 1 else 2,
+                        .block, .block_hollow, .corners => if (blink) 1 else 2,
                         .underline => if (blink) 3 else 4,
-                        .bar => if (blink) 5 else 6,
+                        .bar, .ibeam => if (blink) 5 else 6,
                     };
                     try writer.print("{d} q", .{style});
                 },

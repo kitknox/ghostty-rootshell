@@ -890,7 +890,54 @@ palette: Palette = .{},
 ///   * `bar`
 ///   * `underline`
 ///   * `block_hollow`
+///   * `corners` - brackets at the corners of the cell
+///   * `ibeam` - a bar with serifs
 @"cursor-style": terminal.CursorStyle = .block,
+
+/// Keep the shape set by `cursor-style` when a running program asks for
+/// another one. Programs can still turn blinking on and off.
+///
+/// ROOTSHELL-CURSOR
+@"cursor-style-lock": bool = false,
+
+/// The look of the cursor when its surface isn't focused.
+///
+/// Valid values are:
+///
+///   * `hollow` - an outlined block
+///   * `faded` - the same shape, faded
+///   * `underline`
+///   * `hidden`
+///
+/// ROOTSHELL-CURSOR
+@"cursor-style-unfocused": CursorStyleUnfocused = .hollow,
+
+/// How round the cursor's corners are, from 0 (square) to 1 (a full pill).
+/// This applies to every shape, including the ones programs ask for. Thin
+/// cursors are drawn thicker when rounded, so that the curve can be seen.
+/// Values outside the range are clamped.
+///
+/// ROOTSHELL-CURSOR
+@"cursor-corner-radius": f64 = 0,
+
+/// Draw a soft shadow behind the cursor and the text, dark for a light cursor
+/// and light for a dark one.
+///
+/// ROOTSHELL-CURSOR
+@"cursor-shadow": bool = false,
+
+/// Tint the row the cursor is on. Cells with their own background keep it.
+/// Nothing is drawn on the alternate screen, where programs lay out the whole
+/// surface themselves, or when the surface isn't focused.
+///
+/// ROOTSHELL-CURSOR
+@"cursor-line": bool = false,
+
+/// Keep the cursor visible when its color is too close to the background of
+/// the cell it is on, by drawing it in the cell's text color there.
+///
+/// ROOTSHELL-CURSOR
+@"cursor-auto-contrast": bool = false,
 
 /// Sets the default blinking state of the cursor. This is just the default
 /// state; running programs may override the cursor style using `DECSCUSR` (`CSI
@@ -3263,6 +3310,9 @@ keybind: Keybinds = .{},
 ///
 ///  * `vec4 iPreviousCursorColor` - Color of the previous terminal cursor.
 ///
+///  * `float iCursorRadius` - Corner radius of the terminal cursor, in
+///    pixels. ROOTSHELL-CURSOR
+///
 ///  * `vec4 iCurrentCursorStyle` - Style of the terminal cursor
 ///
 ///    Macros simplified use are defined for the various cursor styles:
@@ -5626,6 +5676,14 @@ pub const ConfirmCloseSurface = enum(c_int) {
     false,
     true,
     always,
+};
+
+/// Valid values for cursor-style-unfocused
+pub const CursorStyleUnfocused = enum(c_int) {
+    hollow,
+    faded,
+    underline,
+    hidden,
 };
 
 /// Valid values for cursor-blink-mode

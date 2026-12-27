@@ -130,6 +130,12 @@ int main(void) {
       case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW:
         style_name = "hollow";
         break;
+      case GHOSTTY_CURSOR_STYLE_CORNERS:
+        style_name = "corners";
+        break;
+      case GHOSTTY_CURSOR_STYLE_IBEAM:
+        style_name = "ibeam";
+        break;
     }
     printf("Cursor at (%u, %u), style: %s\n",
            cursor.viewport_x, cursor.viewport_y, style_name);

@@ -237,6 +237,18 @@ pub const Uniforms = extern struct {
     /// The background color for the whole surface.
     bg_color: [4]u8 align(4),
 
+    /// ROOTSHELL-CURSOR: the cursor's rect (x, y, width, height) in pixels
+    /// from the top left of the grid, for cursors the shader draws.
+    cursor_rect: [4]f32 align(16) = @splat(0),
+    cursor_radius: f32 align(4) = 0,
+    cursor_thickness: f32 align(4) = 0,
+    /// How far the shadow reaches past the cursor.
+    cursor_shadow: f32 align(4) = 0,
+    cursor_shape: u32 align(4) = 0,
+    /// The grid row to tint, or the maximum value for none.
+    cursor_line_row: u32 align(4) = std.math.maxInt(u32),
+    cursor_line_color: [4]u8 align(4) = @splat(0),
+
     /// Various booleans.
     ///
     /// TODO: Maybe put these in a packed struct, like for OpenGL.
@@ -286,12 +298,16 @@ pub const CellText = extern struct {
     bools: packed struct(u8) {
         no_min_contrast: bool = false,
         is_cursor_glyph: bool = false,
-        _padding: u6 = 0,
+        /// ROOTSHELL-CURSOR
+        is_cursor_shadow: bool = false,
+        _padding: u5 = 0,
     } align(1) = .{},
 
     pub const Atlas = enum(u8) {
         grayscale = 0,
         color = 1,
+        /// ROOTSHELL-CURSOR: no texture, the shader draws `cursor_rect`.
+        cursor = 2,
     };
 
     test {

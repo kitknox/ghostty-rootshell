@@ -22,4 +22,11 @@ pub const Style = lib.Enum(.zig, &.{
     // Hollow block cursor. This is a block cursor with the center empty.
     // Reported as DECSCUSR 1 or 2 (block).
     "block_hollow",
+
+    // ROOTSHELL-CURSOR: brackets at the corners of the cell. Reported as
+    // DECSCUSR 1 or 2 (block).
+    "corners",
+
+    // ROOTSHELL-CURSOR: a bar with serifs. Reported as DECSCUSR 5 or 6 (bar).
+    "ibeam",
 });

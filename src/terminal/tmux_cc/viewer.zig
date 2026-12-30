@@ -282,8 +282,10 @@ var orphan_head: ?*Viewer.Pane = null;
 /// thread). It will be freed by `reapOrphan` once its last child / snapshot hold
 /// is released. ROOTSHELL-TMUX (id=viewer-orphan-graveyard)
 fn orphanPane(pane: *Viewer.Pane, alloc: Allocator) void {
-    orphan_mutex.lockUncancelable(pane.io);
-    defer orphan_mutex.unlock(pane.io);
+    // Copied out because the unlock runs after `pane` may have been freed.
+    const io = pane.io;
+    orphan_mutex.lockUncancelable(io);
+    defer orphan_mutex.unlock(io);
     // Re-check retention UNDER the lock. A hold may have been released between
     // the caller's `isRetained()` check and here (e.g. the child detached on its
     // own thread, whose `reapOrphan` found the pane not-yet-listed and no-op'd).
@@ -301,11 +303,12 @@ fn orphanPane(pane: *Viewer.Pane, alloc: Allocator) void {
 
 /// Reap `pane` if it is a graveyard orphan whose last hold has now been
 /// released. Called after every child-detach / snapshot-ref release; a no-op
-/// (cheap list-empty check) while the owning viewer is alive. ROOTSHELL-TMUX
-/// (id=viewer-orphan-graveyard)
-fn reapOrphan(pane: *Viewer.Pane) void {
-    orphan_mutex.lockUncancelable(pane.io);
-    defer orphan_mutex.unlock(pane.io);
+/// (cheap list-empty check) while the owning viewer is alive. The caller no
+/// longer holds `pane`, so it may already be freed: `io` is passed in rather
+/// than read from it. ROOTSHELL-TMUX (id=viewer-orphan-graveyard)
+fn reapOrphan(io: std.Io, pane: *Viewer.Pane) void {
+    orphan_mutex.lockUncancelable(io);
+    defer orphan_mutex.unlock(io);
 
     // Locate `pane` in the list, comparing addresses only (never dereferences a
     // possibly-freed pointer). If it isn't present it was never orphaned, or
@@ -1435,10 +1438,12 @@ pub const Viewer = struct {
         /// destroy the pane if nothing else retains it, so the caller must not
         /// touch the pane again. ROOTSHELL-TMUX (id=viewer-snapshot-refcount)
         pub fn releaseSnapshotRef(self: *Pane) void {
+            // Read while the hold still keeps `self` alive.
+            const io = self.io;
             _ = @atomicRmw(usize, &self.snapshot_refs, .Sub, 1, .acq_rel);
             // May now be a fully-released orphan whose viewer is gone — reap it.
             // After this `self` may be freed; do not touch it again.
-            reapOrphan(self);
+            reapOrphan(io, self);
         }
 
         /// Whether any in-flight snapshot/payload still holds this pane.
@@ -14765,6 +14770,43 @@ test "output batch: the flush budget is a total, not per pane" {
     // Both panes are wedged, so the sweep spends the budget once, not twice.
     // Generous slack for scheduling; the bug this pins is a 2x overrun.
     try testing.expect(spent < 2 * @as(i128, budget));
+}
+
+// The graveyard frees the pane while holding its lock, so it must not read the
+// pane's io to unlock. The page allocator unmaps on free, so a late read faults.
+// ROOTSHELL-TMUX (id=viewer-orphan-graveyard)
+test "orphaned pane: freeing it does not touch it again" {
+    const alloc = std.heap.page_allocator;
+
+    // The last hold is released after the viewer is gone.
+    {
+        var viewer = try Viewer.init(testing.io, alloc, 80, 24);
+        var viewer_alive = true;
+        defer if (viewer_alive) viewer.deinit();
+        try driveStartupOneWindow(&viewer);
+
+        const pane = viewer.panes.get(0).?;
+        pane.clearPendingAttach();
+        pane.acquireSnapshotRef();
+        viewer.deinit();
+        viewer_alive = false;
+        try testing.expectEqual(pane, orphan_head.?);
+        pane.releaseSnapshotRef();
+        try testing.expectEqual(null, orphan_head);
+    }
+
+    // The last hold goes away just before the pane is orphaned.
+    {
+        var viewer = try Viewer.init(testing.io, alloc, 80, 24);
+        defer viewer.deinit();
+        try driveStartupOneWindow(&viewer);
+
+        const pane = viewer.panes.get(0).?;
+        pane.clearPendingAttach();
+        try testing.expect(viewer.panes.swapRemove(0));
+        orphanPane(pane, alloc);
+        try testing.expectEqual(null, orphan_head);
+    }
 }
 
 test "setColors owns a copy of the palette" {

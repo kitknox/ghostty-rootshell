@@ -5717,6 +5717,10 @@ test "click any row of a word-wrapped URL in a TUI" {
             "  \u{2503}  The docs for this are at this link: [https://]    \u{2503} x",
             "  \u{2503}  [example.com/" ++ a[0..30] ++ "]      \u{2503} y",
         }, .url = "https://example.com/" ++ a[0..30] },
+        .{ .name = "question mark after", .cols = 80, .rows = &.{
+            "     Is it still at [https://example.com/after/" ++ a[0..20] ++ "/]",
+            "     [" ++ a ++ "/]?",
+        }, .url = "https://example.com/after/" ++ a[0..20] ++ "/" ++ a ++ "/" },
         .{ .name = "full width", .cols = 40, .rows = &.{
             "[https://example.com/" ++ a[0..20] ++ "]",
             "[" ++ a ++ "]",

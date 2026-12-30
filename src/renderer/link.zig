@@ -127,53 +127,84 @@ pub const Set = struct {
                 // modifying the offset.
                 defer offset = end;
 
-                // Try to extend the match across non-soft-wrapped row
-                // boundaries (e.g., tmux pane wrapping). This appends
-                // coordinates for continuation cells to ext_coords.
-                var ext_coords: terminal.RenderState.StringMap = .empty;
-                defer ext_coords.deinit(alloc);
-                if (end > start) {
-                    _ = extendMatchAcrossRows(
-                        alloc,
-                        link.regex,
-                        render_state,
-                        str[start..end],
-                        map.items[end - 1],
-                        &ext_coords,
-                    ) catch {};
-                }
-
-                // Check hover against both original and extended cells.
-                switch (link.highlight) {
-                    .always, .always_mods => {},
-                    .hover, .hover_mods => if (mouse_viewport) |vp| {
-                        var found = false;
-                        for (map.items[start..end]) |pt| {
-                            if (pt.eql(vp)) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) {
-                            for (ext_coords.items) |pt| {
-                                if (pt.eql(vp)) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!found) continue;
-                    } else continue,
-                }
-
-                // Record the match (original + extended cells).
-                for (map.items[start..end]) |pt| {
-                    try result.put(alloc, pt, {});
-                }
-                for (ext_coords.items) |pt| {
-                    try result.put(alloc, pt, {});
-                }
+                try addMatch(alloc, result, link, render_state, str, map.items, start, end, mouse_viewport);
             }
+
+            // A URL can break right after its scheme, which the regex can't
+            // match without the row below.
+            offset = 0;
+            while (std.mem.indexOfScalarPos(u8, str, offset, ':')) |i| {
+                offset = i + 1;
+                while (offset < str.len and str[offset] == '/') offset += 1;
+                if (offset < str.len and str[offset] > ' ' and str[offset] < 0x80) continue;
+                const scheme = link_extend.trailingScheme(str[0..offset]) orelse continue;
+                try addMatch(alloc, result, link, render_state, str, map.items, offset - scheme.len, offset, mouse_viewport);
+            }
+        }
+    }
+
+    /// Adds the cells of a match, including any rows it continues on, if the
+    /// link is highlighted at the mouse position.
+    fn addMatch(
+        alloc: Allocator,
+        result: *terminal.RenderState.CellSet,
+        link: *const Link,
+        render_state: *const terminal.RenderState,
+        str: []const u8,
+        map: []const point.Coordinate,
+        start: usize,
+        end: usize,
+        mouse_viewport: ?point.Coordinate,
+    ) !void {
+        // Try to extend the match across non-soft-wrapped row
+        // boundaries (e.g., tmux pane wrapping). This appends
+        // coordinates for continuation cells to ext_coords.
+        var ext_coords: terminal.RenderState.StringMap = .empty;
+        defer ext_coords.deinit(alloc);
+        if (end > start) {
+            const extended = extendMatchAcrossRows(
+                alloc,
+                link.regex,
+                render_state,
+                str[start..end],
+                map[end - 1],
+                &ext_coords,
+            ) catch false;
+            // A scheme isn't a link by itself.
+            if (!extended) if (link_extend.trailingScheme(str[start..end])) |scheme| {
+                if (scheme.len == end - start) return;
+            };
+        }
+
+        // Check hover against both original and extended cells.
+        switch (link.highlight) {
+            .always, .always_mods => {},
+            .hover, .hover_mods => if (mouse_viewport) |vp| {
+                var found = false;
+                for (map[start..end]) |pt| {
+                    if (pt.eql(vp)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    for (ext_coords.items) |pt| {
+                        if (pt.eql(vp)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found) return;
+            } else return,
+        }
+
+        // Record the match (original + extended cells).
+        for (map[start..end]) |pt| {
+            try result.put(alloc, pt, {});
+        }
+        for (ext_coords.items) |pt| {
+            try result.put(alloc, pt, {});
         }
     }
 };
@@ -184,10 +215,12 @@ pub const Set = struct {
 /// cursor positioning, the terminal never sets soft-wrap flags. URLs that
 /// span multiple visual rows within a pane appear as separate fragments.
 ///
-/// This function detects when a match ends at a "logical window boundary"
-/// (the right edge of a column range bounded by box-drawing dividers or
-/// terminal edges), then concatenates text from subsequent rows within the
-/// same window and re-runs the regex to find a longer match.
+/// TUIs that wrap text inside their own margins do the same.
+///
+/// This function takes a match that reaches the end of its row's text within
+/// a column window (bounded by box-drawing dividers or terminal edges),
+/// concatenates the rows below that `UrlRow.join` accepts, and re-runs the
+/// regex to find a longer match.
 ///
 /// Extended cell coordinates are appended to `ext_coords`. Returns true
 /// if the match was successfully extended.
@@ -210,14 +243,6 @@ fn extendMatchAcrossRows(
     const row_raws = row_slice.items(.raw)[vp_start..];
     const row_cells_all = row_slice.items(.cells)[vp_start..];
 
-    // Don't extend if the row is part of a soft-wrap chain; the standard
-    // string concatenation in RenderState.string() handles that case.
-    // Must match the Surface-side guard (linkAtPinExtended) which rejects
-    // both wrap and wrap_continuation to keep highlight and activation
-    // consistent.
-    const end_row = row_raws[end_coord.y];
-    if (end_row.wrap or end_row.wrap_continuation) return false;
-
     // Get the cells for the row where the match ends.
     const end_row_cells = row_cells_all[end_coord.y].slice().items(.raw);
 
@@ -228,13 +253,22 @@ fn extendMatchAcrossRows(
         render_state.cols,
     );
 
-    // Check if the match is at the right boundary of the window.
-    if (!link_extend.isAtRightBoundary(end_row_cells, end_coord.x, window)) return false;
+    // Don't extend if the row is part of a soft-wrap chain; the standard
+    // string concatenation in RenderState.string() handles that case.
+    // Must match the Surface-side guard (inSoftWrap) to keep highlight and
+    // activation consistent.
+    if (link_extend.softWraps(row_raws[end_coord.y], end_row_cells, window)) return false;
+    if (end_coord.y > 0 and link_extend.softWraps(
+        row_raws[end_coord.y - 1],
+        row_cells_all[end_coord.y - 1].slice().items(.raw),
+        window,
+    )) return false;
 
     // Only extend scheme-based URLs (https://, ftp://, etc.), NOT file
     // path matches. The path branches of the URL regex are too broad
     // (allow spaces, bare relatives) and would stitch unrelated text.
-    if (!link_extend.hasUrlScheme(initial_text)) return false;
+    if (!link_extend.hasUrlScheme(initial_text) and
+        link_extend.trailingScheme(initial_text) == null) return false;
 
     // Build the extended string: initial match text + continuation rows.
     var ext_builder: std.Io.Writer.Allocating = .init(alloc);
@@ -245,7 +279,15 @@ fn extendMatchAcrossRows(
     // Prepend the initial match text (coordinates already tracked in the
     // caller's map, so we only track continuation coordinates).
     try ext_builder.writer.writeAll(initial_text);
-    const initial_len = initial_text.len;
+    // Rows are written once we know where each one ends. The first starts
+    // after the match, which may have dropped trailing punctuation.
+    var previous = link_extend.UrlRow.init(
+        end_row_cells,
+        window,
+        row_cells_all[end_coord.y].slice().items(.style),
+    );
+    var pending: ?link_extend.ColumnWindow = null;
+    var first_row_len: usize = initial_text.len;
 
     // Extend across subsequent rows within the same column window.
     const max_y: usize = @min(
@@ -255,15 +297,12 @@ fn extendMatchAcrossRows(
 
     var next_y: usize = @as(usize, end_coord.y) + 1;
     while (next_y < max_y) : (next_y += 1) {
-        // Stop at any soft-wrap boundary to avoid mixing contexts.
-        // A row with wrap_continuation is the tail of a soft-wrapped line
-        // above; a row with wrap starts a soft-wrapped continuation below.
-        const next_row_raw = row_raws[next_y];
-        if (next_row_raw.wrap or next_row_raw.wrap_continuation) break;
-
         const next_slice = row_cells_all[next_y].slice();
         const next_cells_raw = next_slice.items(.raw);
-        const next_cells_grapheme = next_slice.items(.grapheme);
+
+        // Stop at a row that soft-wraps to avoid mixing contexts. The row
+        // above doesn't wrap, or we would have stopped there.
+        if (link_extend.softWraps(row_raws[next_y], next_cells_raw, window)) break;
 
         // Verify that the same column window exists on this row.
         const next_window = link_extend.detectColumnWindow(
@@ -272,34 +311,49 @@ fn extendMatchAcrossRows(
             render_state.cols,
         );
         if (next_window.left != window.left or next_window.right != window.right) break;
+        const candidate = link_extend.UrlRow.init(next_cells_raw, next_window, next_slice.items(.style));
+        const join = previous.join(candidate, render_state.screen) orelse break;
 
-        // Extract text from this row within the window.
-        try link_extend.extractWindowText(
-            &ext_builder.writer,
-            next_cells_raw,
-            next_cells_grapheme,
-            next_window,
-            @intCast(next_y),
-            .{ .alloc = alloc, .map = &ext_map },
-        );
-
-        // If this row's content doesn't fill the window, it's likely
-        // the last row of the URL. Include it but stop extending.
-        var last_content_x: ?@TypeOf(end_coord.x) = null;
-        {
-            var x = next_window.right;
-            while (true) {
-                const cp = next_cells_raw[x].codepoint();
-                if (cp != 0 and cp != ' ') {
-                    last_content_x = x;
-                    break;
-                }
-                if (x == next_window.left) break;
-                x -= 1;
+        if (pending) |*bounds| {
+            bounds.right = join.right;
+            try link_extend.extractWindowText(
+                &ext_builder.writer,
+                previous.cells,
+                row_cells_all[next_y - 1].slice().items(.grapheme),
+                bounds.*,
+                @intCast(next_y - 1),
+                .{ .alloc = alloc, .map = &ext_map },
+            );
+        } else {
+            // The match must reach the end of the first row.
+            if (end_coord.x > join.right) return false;
+            for (previous.cells[@as(usize, end_coord.x) + 1 .. @as(usize, join.right) + 1]) |cell| {
+                if (cell.codepoint() == ' ') return false;
             }
+            if (end_coord.x < join.right) try link_extend.extractWindowText(
+                &ext_builder.writer,
+                previous.cells,
+                row_cells_all[end_coord.y].slice().items(.grapheme),
+                .{ .left = end_coord.x + 1, .right = join.right },
+                @intCast(end_coord.y),
+                .{ .alloc = alloc, .map = &ext_map },
+            );
+            first_row_len = ext_builder.writer.buffered().len;
         }
-        if (last_content_x == null or last_content_x.? < next_window.right) break;
+        pending = .{ .left = join.left, .right = window.right };
+        previous = candidate;
     }
+
+    // The last row continues to the edge. The regex finds the URL's end.
+    const last = pending orelse return false;
+    try link_extend.extractWindowText(
+        &ext_builder.writer,
+        previous.cells,
+        row_cells_all[next_y - 1].slice().items(.grapheme),
+        last,
+        @intCast(next_y - 1),
+        .{ .alloc = alloc, .map = &ext_map },
+    );
 
     if (ext_map.items.len == 0) return false;
 
@@ -317,11 +371,11 @@ fn extendMatchAcrossRows(
 
     // Check that the match extends beyond the initial text.
     const match_end: usize = @intCast(ext_region.ends()[0]);
-    if (match_end <= initial_len) return false;
+    if (match_end <= first_row_len) return false;
 
-    // The extended portion covers bytes initial_len..match_end.
+    // The extended portion covers bytes initial_text.len..match_end.
     // ext_map tracks coordinates starting from the first continuation byte.
-    const ext_byte_count = @min(match_end - initial_len, ext_map.items.len);
+    const ext_byte_count = @min(match_end - initial_text.len, ext_map.items.len);
     if (ext_byte_count == 0) return false;
 
     for (ext_map.items[0..ext_byte_count]) |pt| {

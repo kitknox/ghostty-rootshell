@@ -5538,9 +5538,422 @@ fn linkAtPos(
         return .{ .action = ._open_osc8, .selection = sel };
     }
 
-    // Fall back to configured links, then try multi-row extension.
-    return try self.linkAtPin(mouse_pin, mouse_mods) orelse
-        try self.linkAtPinExtended(mouse_pin, mouse_mods);
+    return self.configuredLinkAtPin(mouse_pin, mouse_mods);
+}
+
+fn configuredLinkAtPin(self: *Surface, mouse_pin: terminal.Pin, mouse_mods: input.Mods) !?Link {
+    // Either fragment can match on its own (a URL on the first row,
+    // a path on the next). Prefer the full target under the pointer.
+    return try self.linkAtPinExtended(mouse_pin, mouse_mods) orelse
+        try self.linkAtPin(mouse_pin, mouse_mods);
+}
+
+test "click either row of a padded URL in a tmux TUI" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .tmux = undefined };
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 183, .rows = 9 });
+    defer t.deinit(alloc);
+    surface.renderer_state.terminal = &t;
+    const rule: input.Link = .{
+        .regex = @import("config/url.zig").regex,
+        .action = .open,
+        .highlight = .hover,
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try rule.oniRegex(),
+        .action = rule.action,
+        .highlight = rule.highlight,
+    }};
+    defer links[0].regex.deinit();
+    surface.config.links = &links;
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const part = "abcdefghijklmnopqrstuvwxyz0123456789/";
+    const first = "https://example.com/rootshell/wrapped-link-test/" ++ part ++ part ++ part;
+    const last = part ++ part[0..36] ++ "?end=complete";
+    stream.nextSlice("\x1b[?1049h");
+    for ([_][]const u8{ "\x1b[32m", "\x1b[4;36m" }) |style| {
+        stream.nextSlice("     ");
+        stream.nextSlice(style);
+        stream.nextSlice(first ++ "\x1b[0m                   \r\n     ");
+        stream.nextSlice(style);
+        stream.nextSlice(last ++ "\x1b[0m\r\n");
+    }
+    // A color change or different indent indicates a separate token.
+    stream.nextSlice("     \x1b[32m" ++ first ++ "\x1b[0m\r\n     \x1b[33mword\x1b[0m\r\n");
+    stream.nextSlice("     \x1b[32m" ++ first ++ "\x1b[0m\r\n   \x1b[32mword\x1b[0m\r\n");
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+    var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
+    defer set.deinit(alloc);
+    for (0..4) |y| {
+        const pin = t.screens.active.pages.pin(.{ .active = .{ .x = 9, .y = @intCast(y) } }).?;
+        const link = (try surface.configuredLinkAtPin(pin, .{})) orelse return error.MissingLink;
+        defer if (link.url) |u| alloc.free(u);
+        try testing.expectEqualStrings(first ++ last, link.url orelse "");
+        var result: terminal.RenderState.CellSet = .empty;
+        defer result.deinit(alloc);
+        try set.renderCellMap(alloc, &result, &state, .{ .x = 9, .y = @intCast(y) }, .{});
+        try testing.expect(result.contains(.{ .x = 5, .y = @intCast(y - y % 2) }));
+        try testing.expect(result.contains(.{ .x = 4 + last.len, .y = @intCast(y | 1) }));
+        try testing.expect(!result.contains(.{ .x = 4, .y = @intCast(y) }));
+    }
+    for ([_]u16{ 4, 6 }) |y| {
+        const pin = t.screens.active.pages.pin(.{ .active = .{ .x = 9, .y = y } }).?;
+        const link = (try surface.configuredLinkAtPin(pin, .{})).?;
+        defer if (link.url) |u| alloc.free(u);
+        try testing.expect(link.url == null);
+    }
+}
+
+test "a URL that ends at the edge of the primary screen doesn't continue" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .pipe = undefined };
+    const t = &surface.io.terminal;
+    t.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 4 });
+    defer t.deinit(alloc);
+    const rule: input.Link = .{
+        .regex = @import("config/url.zig").regex,
+        .action = .open,
+        .highlight = .hover,
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try rule.oniRegex(),
+        .action = rule.action,
+        .highlight = rule.highlight,
+    }};
+    defer links[0].regex.deinit();
+    surface.config.links = &links;
+    var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
+    defer set.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const url = "https://example.com/abcdefghij";
+    stream.nextSlice(url ++ "\r\nsrc/main.zig");
+    const pin = t.screens.active.pages.pin(.{ .active = .{ .x = 5, .y = 0 } }).?;
+    const link = (try surface.configuredLinkAtPin(pin, .{})).?;
+    defer if (link.url) |u| alloc.free(u);
+    try testing.expect(link.url == null);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, t);
+    var result: terminal.RenderState.CellSet = .empty;
+    defer result.deinit(alloc);
+    try set.renderCellMap(alloc, &result, &state, .{ .x = 5, .y = 0 }, .{});
+    try testing.expectEqual(url.len, result.count());
+}
+
+test "click any row of a word-wrapped URL in a TUI" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Layouts captured from a TUI that breaks lines after URL separators.
+    // Brackets mark link styling and aren't drawn. Each `url` is the target
+    // for every bracketed run, or null when each run is its own target.
+    const a = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const Case = struct { name: []const u8, cols: u16, rows: []const []const u8, url: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .name = "three rows", .cols = 120, .rows = &.{
+            "     [https://example.com/three-rows/" ++ a ++ "/" ++ a ++ "/]",
+            "     [" ++ a ++ "/" ++ a ++ "/" ++ a ++ "?]",
+            "     [end=three]",
+        }, .url = "https://example.com/three-rows/" ++ a ++ "/" ++ a ++ "/" ++ a ++ "/" ++ a ++ "/" ++ a ++ "?end=three" },
+        .{ .name = "short first row", .cols = 80, .rows = &.{
+            "     [https://example.com/search?]",
+            "     [first=" ++ a ++ "&second=" ++ a[0..24] ++ "]",
+            "     [" ++ a[24..] ++ "&end=query]",
+        }, .url = "https://example.com/search?first=" ++ a ++ "&second=" ++ a ++ "&end=query" },
+        .{ .name = "unbroken token", .cols = 80, .rows = &.{
+            "     [https://example.com/]",
+            "     [" ++ a ++ a ++ "]",
+            "     [" ++ a ++ "END]",
+        }, .url = "https://example.com/" ++ a ++ a ++ a ++ "END" },
+        .{ .name = "code block", .cols = 80, .rows = &.{
+            "     [https://example.com/code-block/" ++ a ++ "/]",
+            "     [" ++ a ++ "?end=code]",
+        }, .url = "https://example.com/code-block/" ++ a ++ "/" ++ a ++ "?end=code" },
+        .{ .name = "text before", .cols = 100, .rows = &.{
+            "     The documentation is at [https://example.com/before/" ++ a ++ "/]",
+            "     [" ++ a ++ "?end=before]",
+        }, .url = "https://example.com/before/" ++ a ++ "/" ++ a ++ "?end=before" },
+        .{ .name = "text after", .cols = 80, .rows = &.{
+            "     [https://example.com/after/" ++ a ++ "/]",
+            "     [" ++ a ++ "?end=after] has the full details.",
+        }, .url = "https://example.com/after/" ++ a ++ "/" ++ a ++ "?end=after" },
+        .{ .name = "bullet", .cols = 80, .rows = &.{
+            "     - [https://example.com/bullet/" ++ a ++ "/]",
+            "       [" ++ a ++ "?end=bullet]",
+        }, .url = "https://example.com/bullet/" ++ a ++ "/" ++ a ++ "?end=bullet" },
+        .{ .name = "bullet with text", .cols = 100, .rows = &.{
+            "     - See [https://example.com/bullet/" ++ a ++ "/]",
+            "       [" ++ a ++ "?end=bullet] for more.",
+        }, .url = "https://example.com/bullet/" ++ a ++ "/" ++ a ++ "?end=bullet" },
+        .{ .name = "break after a dot", .cols = 60, .rows = &.{
+            "     [https://example.com/files/archive.]",
+            "     [" ++ a ++ "/x]",
+        }, .url = "https://example.com/files/archive." ++ a ++ "/x" },
+        .{ .name = "break after the scheme", .cols = 60, .rows = &.{
+            "     The documentation for this is at this link: [https://]",
+            "     [example.com/" ++ a ++ "/]",
+            "     [" ++ a ++ "?end=scheme] now.",
+        }, .url = "https://example.com/" ++ a ++ "/" ++ a ++ "?end=scheme" },
+        .{ .name = "break inside the scheme", .cols = 60, .rows = &.{
+            "     The documentation for this is right here now: [https:]",
+            "     [//example.com/" ++ a[0..30] ++ "/]",
+            "     [" ++ a ++ "?end=scheme] now.",
+        }, .url = "https://example.com/" ++ a[0..30] ++ "/" ++ a ++ "?end=scheme" },
+        .{ .name = "break after the scheme in a pane", .cols = 60, .rows = &.{
+            "  \u{2503}  The docs for this are at this link: [https://]    \u{2503} x",
+            "  \u{2503}  [example.com/" ++ a[0..30] ++ "]      \u{2503} y",
+        }, .url = "https://example.com/" ++ a[0..30] },
+        .{ .name = "full width", .cols = 40, .rows = &.{
+            "[https://example.com/" ++ a[0..20] ++ "]",
+            "[" ++ a ++ "]",
+        }, .url = "https://example.com/" ++ a[0..20] ++ a },
+        .{ .name = "bordered pane", .cols = 80, .rows = &.{
+            "  \u{2503}  See [https://example.com/pane/" ++ a ++ "/]",
+            "  \u{2503}  [" ++ a ++ "?end=pane] now",
+        }, .url = "https://example.com/pane/" ++ a ++ "/" ++ a ++ "?end=pane" },
+        // The right margin is wider than the left one.
+        .{ .name = "wide right margin", .cols = 80, .rows = &.{
+            "  \u{2503}  [https://example.com/search?]",
+            "  \u{2503}  [" ++ a ++ a[0..35] ++ "]    ",
+            "  \u{2503}  [" ++ a ++ "END]",
+        }, .url = "https://example.com/search?" ++ a ++ a[0..35] ++ a ++ "END" },
+        // The next chunk would have fitted, so these lines weren't wrapped.
+        .{ .name = "separate lines", .cols = 80, .rows = &.{
+            "     [https://example.com/list/]",
+            "     [notes/today.txt]",
+        }, .url = null },
+        .{ .name = "separate URLs", .cols = 80, .rows = &.{
+            "     [https://example.com/" ++ a ++ "/first/]",
+            "     [https://example.com/second/" ++ a ++ "]",
+        }, .url = null },
+        .{ .name = "bare scheme", .cols = 80, .rows = &.{
+            "     Links start with [https://]",
+            "     [example.com/today]",
+        }, .url = null },
+        .{ .name = "word after a colon", .cols = 60, .rows = &.{
+            "     Use one of the two web schemes for this link: [https:]",
+            "     [" ++ a[0..20] ++ "]",
+        }, .url = null },
+        .{ .name = "deep indent", .cols = 80, .rows = &.{
+            "                    [https://example.com/abcdefghi/]",
+            "                    [" ++ a[0..18] ++ "]",
+        }, .url = null },
+        .{ .name = "outdented", .cols = 80, .rows = &.{
+            "     [https://example.com/" ++ a ++ "/first/]",
+            "   [" ++ a ++ "/" ++ a[0..20] ++ "]",
+        }, .url = null },
+    };
+
+    const rule: input.Link = .{
+        .regex = @import("config/url.zig").regex,
+        .action = .open,
+        .highlight = .hover,
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try rule.oniRegex(),
+        .action = rule.action,
+        .highlight = rule.highlight,
+    }};
+    defer links[0].regex.deinit();
+    var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
+    defer set.deinit(alloc);
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        const surface = try alloc.create(Surface);
+        defer alloc.destroy(surface);
+        surface.alloc = alloc;
+        surface.io.backend = .{ .pipe = undefined };
+        surface.config.links = &links;
+        const t = &surface.io.terminal;
+        t.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = case.cols, .rows = 6 });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+
+        const Run = struct { y: u16, left: u16, right: u16, text: []const u8 };
+        var runs: [4]Run = undefined;
+        var count: usize = 0;
+        for (case.rows, 0..) |row, y| {
+            var x: u16 = 0;
+            const link_start = std.mem.indexOfScalar(u8, row, '[').?;
+            const link_end = std.mem.indexOfScalar(u8, row, ']').?;
+            x = @intCast(try std.unicode.utf8CountCodepoints(row[0..link_start]));
+            const text = row[link_start + 1 .. link_end];
+            stream.nextSlice("\x1b[37m");
+            stream.nextSlice(row[0..link_start]);
+            stream.nextSlice("\x1b[4;36m");
+            stream.nextSlice(text);
+            stream.nextSlice("\x1b[0;37m");
+            stream.nextSlice(row[link_end + 1 ..]);
+            stream.nextSlice("\x1b[0m\r\n");
+            runs[count] = .{ .y = @intCast(y), .left = x, .right = x + @as(u16, @intCast(text.len)) - 1, .text = text };
+            count += 1;
+        }
+
+        var state: terminal.RenderState = .empty;
+        defer state.deinit(alloc);
+        try state.update(alloc, t);
+
+        for (runs[0..count]) |run| for ([_]u16{ run.left, run.right }) |x| {
+            const pin = t.screens.active.pages.pin(.{ .active = .{ .x = x, .y = run.y } }).?;
+            const link_ = try surface.configuredLinkAtPin(pin, .{});
+            defer if (link_) |l| if (l.url) |u| alloc.free(u);
+            if (case.url) |expected| {
+                const got: []const u8 = if (link_) |l| l.url orelse "(this row only)" else "(no link)";
+                if (!std.mem.eql(u8, expected, got)) {
+                    std.debug.print("{s}: click ({d},{d}): {s}\n", .{ case.name, x, run.y, got });
+                    failures += 1;
+                }
+            } else if (link_) |l| if (l.url != null) {
+                std.debug.print("{s}: joined: {s}\n", .{ case.name, l.url.? });
+                failures += 1;
+            };
+
+            // The highlight must cover exactly what a click opens.
+            var result: terminal.RenderState.CellSet = .empty;
+            defer result.deinit(alloc);
+            try set.renderCellMap(alloc, &result, &state, .{ .x = x, .y = run.y }, .{});
+            if (case.url == null) continue;
+            var expected_cells: usize = 0;
+            for (runs[0..count]) |r| for (r.left..r.right + 1) |cx| {
+                expected_cells += 1;
+                if (!result.contains(.{ .x = @intCast(cx), .y = r.y })) {
+                    std.debug.print("{s}: hover ({d},{d}): row {d} not highlighted\n", .{ case.name, x, run.y, r.y });
+                    failures += 1;
+                    break;
+                }
+            };
+            if (result.count() > expected_cells) {
+                std.debug.print("{s}: hover ({d},{d}): highlight too wide\n", .{ case.name, x, run.y });
+                failures += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "click a word-wrapped URL after the terminal shrinks" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .pipe = undefined };
+    const t = &surface.io.terminal;
+    t.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 80, .rows = 4 });
+    defer t.deinit(alloc);
+    const rule: input.Link = .{
+        .regex = @import("config/url.zig").regex,
+        .action = .open,
+        .highlight = .hover,
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try rule.oniRegex(),
+        .action = rule.action,
+        .highlight = rule.highlight,
+    }};
+    defer links[0].regex.deinit();
+    surface.config.links = &links;
+    var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
+    defer set.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?1049h");
+    try t.resize(alloc, .{ .cols = 50, .rows = 4 });
+    const blank: [80]u8 = @splat(' ');
+    // The program draws rows for the old size before it handles the new one.
+    for (1..4) |y| {
+        var buf: [16]u8 = undefined;
+        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{y}));
+        stream.nextSlice(&blank);
+    }
+    const first = "https://example.com/abcdefghijklmnop/";
+    const last = "qrstuvwxyz0123456789/end";
+    stream.nextSlice("\x1b[1;1H  \x1b[4;36m" ++ first ++ "\x1b[0m");
+    stream.nextSlice(blank[0 .. 50 - 2 - first.len]);
+    stream.nextSlice("\x1b[2;1H  \x1b[4;36m" ++ last ++ "\x1b[0m");
+    stream.nextSlice(blank[0 .. 50 - 2 - last.len]);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, t);
+    for (0..2) |y| {
+        const pin = t.screens.active.pages.pin(.{ .active = .{ .x = 5, .y = @intCast(y) } }).?;
+        try testing.expect(pin.rowAndCell().row.wrap);
+        const link = (try surface.configuredLinkAtPin(pin, .{})) orelse return error.MissingLink;
+        defer if (link.url) |u| alloc.free(u);
+        try testing.expectEqualStrings(first ++ last, link.url orelse "");
+        var result: terminal.RenderState.CellSet = .empty;
+        defer result.deinit(alloc);
+        try set.renderCellMap(alloc, &result, &state, .{ .x = 5, .y = @intCast(y) }, .{});
+        try testing.expectEqual(first.len + last.len, result.count());
+    }
+}
+
+test "click either row of a wrapped URL" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .pipe = undefined };
+    const t = &surface.io.terminal;
+    t.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 19, .rows = 8 });
+    defer t.deinit(alloc);
+    const rule: input.Link = .{
+        .regex = @import("config/url.zig").regex,
+        .action = .open,
+        .highlight = .hover,
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try rule.oniRegex(),
+        .action = rule.action,
+        .highlight = rule.highlight,
+    }};
+    defer links[0].regex.deinit();
+    surface.config.links = &links;
+
+    // A multiplexer can position the cursor explicitly instead of soft wrapping.
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b[?1049h\x1b[H");
+    stream.nextSlice("https://example.com\x1b[2;1H/path?q=1 more");
+    stream.nextSlice("\x1b[3;1Hhttps://example.com/path?q=1 more");
+    // A separate URL after a full-width line must remain independent.
+    stream.nextSlice("\x1b[5;1Hhttps://example.com\x1b[6;1Hhttps://other.io");
+    stream.nextSlice("\x1b[7;1Hhttps://a.io│other\x1b[8;1H/test       │pane");
+    const screen = t.screens.active;
+    const full = "https://example.com/path?q=1";
+    const targets = [_][]const u8{
+        full,                  full,               full,                full,
+        "https://example.com", "https://other.io", "https://a.io/test", "https://a.io/test",
+    };
+    for (targets, 0..) |expected, y| {
+        const pin = screen.pages.pin(.{ .active = .{ .x = 3, .y = @intCast(y) } }).?;
+        const link = (try surface.configuredLinkAtPin(pin, .{})).?;
+        const target = link.url orelse try screen.selectionString(alloc, .{
+            .sel = link.selection,
+            .trim = false,
+        });
+        defer alloc.free(target);
+        try testing.expectEqualStrings(expected, target);
+    }
 }
 
 /// Detects if a link is present at the given pin.
@@ -5594,15 +6007,23 @@ fn linkAtPin(
     return null;
 }
 
+/// Returns true if text in the column window soft-wraps to or from this row.
+fn inSoftWrap(pin: terminal.Pin, window: terminal.link_extend.ColumnWindow) bool {
+    const softWraps = terminal.link_extend.softWraps;
+    if (softWraps(pin.rowAndCell().row.*, pin.cells(.all), window)) return true;
+    const above = pin.up(1) orelse return false;
+    return softWraps(above.rowAndCell().row.*, above.cells(.all), window);
+}
+
 /// Attempts to detect a link that spans multiple non-soft-wrapped rows
-/// within a logical column window (e.g., a tmux pane). This is called
-/// as a fallback when the standard `linkAtPin` finds no match.
+/// within a logical column window (e.g., a tmux pane).
 ///
 /// When terminal multiplexers use explicit cursor positioning, URLs that
 /// wrap at pane boundaries are split across physical rows without the
-/// `row.wrap` flag. This method detects the column window (bounded by
-/// box-drawing dividers or terminal edges), concatenates text from
-/// adjacent rows within the window, and searches for URL matches.
+/// `row.wrap` flag. TUIs that wrap text inside their own margins do the
+/// same. This method detects the column window (bounded by box-drawing
+/// dividers or terminal edges), concatenates adjacent rows that
+/// `UrlRow.join` accepts, and searches for URL matches.
 ///
 /// Requires the renderer state mutex is held.
 fn linkAtPinExtended(
@@ -5614,14 +6035,13 @@ fn linkAtPinExtended(
 
     if (self.config.links.len == 0) return null;
 
-    // Don't extend for soft-wrapped rows (standard path handles them).
-    const mouse_row = mouse_pin.rowAndCell().row;
-    if (mouse_row.wrap or mouse_row.wrap_continuation) return null;
-
     // Detect column window at mouse position.
     const all_cells = mouse_pin.cells(.all);
     const cols = mouse_pin.node.cols();
     const window = link_ext.detectColumnWindow(all_cells, mouse_pin.x, cols);
+
+    // Don't extend for soft-wrapped rows (standard path handles them).
+    if (inSoftWrap(mouse_pin, window)) return null;
 
     // Don't try extension if mouse is on a divider.
     if (link_ext.isVerticalDivider(all_cells[mouse_pin.x].codepoint())) return null;
@@ -5631,98 +6051,51 @@ fn linkAtPinExtended(
     var row_count: usize = 0;
     var mouse_row_idx: usize = 0;
 
-    // Go up from mouse row to find the top of the potential URL.
-    // Only include rows above whose content fills the column window
-    // to the right boundary — this indicates the text wrapped from
-    // that row to the next. A row like "/tmp/url.sh" that doesn't
-    // fill the pane width is NOT a continuation source.
-    {
-        var up_pins: [link_ext.max_extend_rows]terminal.Pin = undefined;
-        var up_count: usize = 0;
-        var it = mouse_pin.rowIterator(.left_up, null);
-        _ = it.next(); // skip self
-        while (up_count < link_ext.max_extend_rows) {
-            const p = it.next() orelse break;
-            const p_row = p.rowAndCell().row;
-            // Stop at soft-wrap boundaries (different wrapping context).
-            if (p_row.wrap or p_row.wrap_continuation) break;
-            const p_cells = p.cells(.all);
-            const pw = link_ext.detectColumnWindow(p_cells, window.left, cols);
-            if (pw.left != window.left or pw.right != window.right) break;
-            // Only include this row if its content fills the window to
-            // the right boundary (meaning it wrapped to the next row).
-            var last_content_x: ?terminal.size.CellCountInt = null;
-            {
-                var x = pw.right;
-                while (true) {
-                    const cp = p_cells[x].codepoint();
-                    if (cp != 0 and cp != ' ') {
-                        last_content_x = x;
-                        break;
-                    }
-                    if (x == pw.left) break;
-                    x -= 1;
-                }
-            }
-            if (last_content_x == null or last_content_x.? < pw.right) break;
-            up_pins[up_count] = p;
-            up_count += 1;
-        }
-        // Add in reverse order (top to bottom).
-        var i = up_count;
-        while (i > 0) {
-            i -= 1;
-            row_pins_buf[row_count] = up_pins[i];
-            row_count += 1;
-        }
+    const screen_key = self.uiTerminalLocked().screens.active_key;
+    const current = link_ext.UrlRow.init(all_cells, window, mouse_pin);
+    var bounds: [row_pins_buf.len]link_ext.ColumnWindow = @splat(window);
+    var previous = current;
+    var mouse_left = window.left;
+    var up = mouse_pin.rowIterator(.left_up, null);
+    _ = up.next();
+    while (row_count < link_ext.max_extend_rows) {
+        const p = up.next() orelse break;
+        if (inSoftWrap(p, window)) break;
+        const cells = p.cells(.all);
+        const w = link_ext.detectColumnWindow(cells, window.left, cols);
+        if (!std.meta.eql(w, window)) break;
+        const candidate = link_ext.UrlRow.init(cells, w, p);
+        const join = candidate.join(previous, screen_key) orelse break;
+        // Collected bottom to top, with the mouse row's own bounds at the end.
+        if (row_count == 0) mouse_left = join.left else bounds[row_count - 1].left = join.left;
+        row_pins_buf[row_count] = p;
+        bounds[row_count].right = join.right;
+        row_count += 1;
+        previous = candidate;
     }
-
-    // Current (mouse) row.
+    std.mem.reverse(terminal.Pin, row_pins_buf[0..row_count]);
+    std.mem.reverse(link_ext.ColumnWindow, bounds[0..row_count]);
     mouse_row_idx = row_count;
     row_pins_buf[row_count] = mouse_pin;
+    bounds[row_count].left = mouse_left;
     row_count += 1;
 
-    // Go down from mouse row. Only extend if the previous row's content
-    // fills the window to the right boundary (indicating it wrapped).
-    {
-        var it = mouse_pin.rowIterator(.right_down, null);
-        _ = it.next(); // skip self
-
-        // Check if the previous row (initially the mouse row) fills the window.
-        var prev_cells = all_cells;
-        var prev_window = window;
-
-        var down_count: usize = 0;
-        while (down_count < link_ext.max_extend_rows) : (down_count += 1) {
-            // Only extend if previous row fills the window to the right edge.
-            var prev_last_x: ?terminal.size.CellCountInt = null;
-            {
-                var x = prev_window.right;
-                while (true) {
-                    const cp = prev_cells[x].codepoint();
-                    if (cp != 0 and cp != ' ') {
-                        prev_last_x = x;
-                        break;
-                    }
-                    if (x == prev_window.left) break;
-                    x -= 1;
-                }
-            }
-            if (prev_last_x == null or prev_last_x.? < prev_window.right) break;
-
-            const p = it.next() orelse break;
-            const p_row = p.rowAndCell().row;
-            // Stop at any soft-wrap boundary to avoid mixing contexts.
-            if (p_row.wrap or p_row.wrap_continuation) break;
-            const p_cells = p.cells(.all);
-            const pw = link_ext.detectColumnWindow(p_cells, window.left, cols);
-            if (pw.left != window.left or pw.right != window.right) break;
-            row_pins_buf[row_count] = p;
-            row_count += 1;
-
-            prev_cells = p_cells;
-            prev_window = pw;
-        }
+    previous = current;
+    var down = mouse_pin.rowIterator(.right_down, null);
+    _ = down.next();
+    while (row_count <= mouse_row_idx + link_ext.max_extend_rows) {
+        const p = down.next() orelse break;
+        if (inSoftWrap(p, window)) break;
+        const cells = p.cells(.all);
+        const w = link_ext.detectColumnWindow(cells, window.left, cols);
+        if (!std.meta.eql(w, window)) break;
+        const candidate = link_ext.UrlRow.init(cells, w, p);
+        const join = previous.join(candidate, screen_key) orelse break;
+        bounds[row_count - 1].right = join.right;
+        row_pins_buf[row_count] = p;
+        bounds[row_count].left = join.left;
+        row_count += 1;
+        previous = candidate;
     }
 
     // Need more than one row for multi-row extension.
@@ -5739,11 +6112,12 @@ fn linkAtPinExtended(
     // Track the exact byte offset of the mouse cell (not the whole row).
     var mouse_cell_byte: ?usize = null;
 
+    var row_byte_ends: [row_pins_buf.len]usize = undefined;
     for (row_pins, 0..) |rp, idx| {
         // Write cells within the column window (grapheme-aware).
         const r_cells = rp.cells(.all);
-        const end_col: usize = @min(@as(usize, window.right) + 1, @as(usize, cols));
-        var x: usize = window.left;
+        const end_col: usize = @min(@as(usize, bounds[idx].right) + 1, @as(usize, cols));
+        var x: usize = bounds[idx].left;
         while (x < end_col) : (x += 1) {
             const cell = &r_cells[x];
             const cp = cell.codepoint();
@@ -5773,6 +6147,7 @@ fn linkAtPinExtended(
             cell_pin.x = @intCast(x);
             try pin_map.appendNTimes(self.alloc, cell_pin, byte_len);
         }
+        row_byte_ends[idx] = text_buf.writer.buffered().len;
     }
 
     const text = text_buf.writer.buffered();
@@ -5780,40 +6155,13 @@ fn linkAtPinExtended(
     const mouse_byte = mouse_cell_byte orelse return null;
 
     // Search using the same strategy as the renderer: find a regex match
-    // on a single row that ends at that row's right boundary, then extend
+    // on a single row that reaches the end of that row's text, then extend
     // forward across continuation rows and verify the extended match covers
     // the mouse position.
     //
     // Try each collected row as a potential anchor (not just the first),
-    // because unrelated full-width rows may have been collected above the
-    // real URL start.
-
-    // Build per-row byte boundaries in the concatenated text.
-    var row_byte_ends: [link_ext.max_extend_rows * 2 + 1]usize = undefined;
-    {
-        var byte_pos: usize = 0;
-        for (row_pins, 0..) |rp, idx| {
-            const r_cells = rp.cells(.all);
-            const end_col: usize = @min(@as(usize, window.right) + 1, @as(usize, cols));
-            var rx: usize = window.left;
-            while (rx < end_col) : (rx += 1) {
-                const cell = &r_cells[rx];
-                const cp = cell.codepoint();
-                if (cp == 0) continue;
-                byte_pos += std.unicode.utf8CodepointSequenceLength(cp) catch continue;
-                if (cell.hasGrapheme()) {
-                    var gp = rp;
-                    gp.x = @intCast(rx);
-                    if (gp.grapheme(cell)) |graphemes| {
-                        for (graphemes) |gcp| {
-                            byte_pos += std.unicode.utf8CodepointSequenceLength(gcp) catch continue;
-                        }
-                    }
-                }
-            }
-            row_byte_ends[idx] = byte_pos;
-        }
-    }
+    // because unrelated rows may have been collected above the real URL
+    // start.
 
     for (self.config.links) |*cfg_link| {
         if (mouse_mods) |mods| switch (cfg_link.highlight) {
@@ -5829,29 +6177,44 @@ fn linkAtPinExtended(
             const anchor_text = text[anchor_start..anchor_end];
 
             // Search for a regex match within this single row's text.
+            // Then try a scheme at the end of the row, which the regex can't
+            // match without the row below.
             var search_offset: usize = 0;
-            while (search_offset < anchor_text.len) {
-                var region = cfg_link.regex.search(
-                    anchor_text[search_offset..],
-                    .{},
-                ) catch |err| switch (err) {
-                    error.Mismatch => break,
-                    else => return err,
-                };
-                defer region.deinit();
+            var done = false;
+            while (!done) {
+                var m_start: usize = undefined;
+                var m_end_anchor: usize = undefined;
+                var bare_scheme = false;
+                const found = if (search_offset < anchor_text.len)
+                    cfg_link.regex.search(anchor_text[search_offset..], .{}) catch |err| switch (err) {
+                        error.Mismatch => null,
+                        else => return err,
+                    }
+                else
+                    null;
+                if (found) |match| {
+                    var region = match;
+                    defer region.deinit();
+                    m_start = anchor_start + search_offset + @as(usize, @intCast(region.starts()[0]));
+                    m_end_anchor = anchor_start + search_offset + @as(usize, @intCast(region.ends()[0]));
+                    search_offset += @intCast(region.ends()[0]);
+                } else {
+                    done = true;
+                    bare_scheme = true;
+                    const scheme = link_ext.trailingScheme(anchor_text) orelse break;
+                    m_start = anchor_end - scheme.len;
+                    m_end_anchor = anchor_end;
+                }
 
-                const m_start = anchor_start + search_offset + @as(usize, @intCast(region.starts()[0]));
-                const m_end_anchor = anchor_start + search_offset + @as(usize, @intCast(region.ends()[0]));
-                defer search_offset += @as(usize, @intCast(region.ends()[0]));
-
-                // The match must end at this row's boundary (fills the row).
-                if (m_end_anchor < anchor_end) continue;
+                // The match must reach the end of the row. The regex drops
+                // trailing punctuation, which may be inside the full URL.
+                if (std.mem.indexOfScalar(u8, text[m_end_anchor..anchor_end], ' ') != null) continue;
 
                 // Only extend scheme-based URLs (https://, ftp://, etc.),
                 // NOT file path matches. The path branches of the URL regex
                 // are too broad (allow spaces, bare relatives) and would
                 // stitch unrelated text across rows.
-                if (!terminal.link_extend.hasUrlScheme(text[m_start..m_end_anchor])) continue;
+                if (!bare_scheme and !link_ext.hasUrlScheme(text[m_start..m_end_anchor])) continue;
 
                 // Extend: re-run the regex on the full text from this match start.
                 var full_region = cfg_link.regex.search(
@@ -5869,7 +6232,7 @@ fn linkAtPinExtended(
                 const full_m_end = m_start + @as(usize, @intCast(full_region.ends()[0]));
 
                 // Must actually extend beyond the anchor row.
-                if (full_m_end <= m_end_anchor) continue;
+                if (full_m_end <= anchor_end) continue;
 
                 // The mouse cell must be within the match (cell-precise).
                 if (mouse_byte < m_start or mouse_byte >= full_m_end) continue;

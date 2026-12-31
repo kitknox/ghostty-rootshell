@@ -1637,6 +1637,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             return elapsed < scroll_mode_ms * std.time.ns_per_ms;
         }
 
+        /// ROOTSHELL-COALESCE: a scroll step this recent means another is
+        /// about to follow. Much shorter than scroll mode, whose grace period
+        /// outlasts the scrolling.
+        const scroll_step_ms: i64 = 20;
+
+        /// ROOTSHELL-COALESCE: true while scroll steps arrive at frame rate.
+        pub fn scrollStepping(self: *const Self) bool {
+            const last = self.scroll_input_ns.load(.monotonic);
+            if (last == 0) return false;
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            const elapsed: i64 = @as(i64, @intCast(now.nanoseconds)) - last;
+            return elapsed < scroll_step_ms * std.time.ns_per_ms;
+        }
+
         /// No render-thread damage for this long pauses the display link.
         /// Kept below the 600ms cursor-blink interval so an idle prompt with
         /// a blinking cursor fully parks the link — each blink toggle becomes

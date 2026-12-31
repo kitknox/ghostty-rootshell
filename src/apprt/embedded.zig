@@ -2317,8 +2317,9 @@ pub const CAPI = struct {
         sel: Selection,
         result: *Text,
     ) bool {
-        surface.core_surface.renderer_state.mutex.lockUncancelable(global.io());
-        defer surface.core_surface.renderer_state.mutex.unlock(global.io());
+        // Scrolling reads this on the app thread (id=pipe-lock-handoff).
+        surface.core_surface.renderer_state.lockDemand(global.io());
+        defer surface.core_surface.renderer_state.unlockDemand(global.io());
 
         const core_sel = sel.core(
             surface.core_surface.renderer_state.terminal.screens.active,
@@ -3666,8 +3667,9 @@ pub const CAPI = struct {
         out: *terminal.Scrollbar.C,
     ) bool {
         const core_surface = &surface.core_surface;
-        core_surface.renderer_state.mutex.lockUncancelable(global.io());
-        defer core_surface.renderer_state.mutex.unlock(global.io());
+        // Scrolling asks this on the app thread (id=pipe-lock-handoff).
+        core_surface.renderer_state.lockDemand(global.io());
+        defer core_surface.renderer_state.unlockDemand(global.io());
 
         const screen = uiTerminalLocked(core_surface).screens.get(.primary) orelse return false;
         const scrollbar = screen.pages.scrollbar();
@@ -4034,8 +4036,9 @@ pub const CAPI = struct {
     /// to alternate before reconnect output arrives, protecting primary scrollback.
     export fn ghostty_surface_is_alternate_active(surface: *Surface) bool {
         const core_surface = &surface.core_surface;
-        core_surface.renderer_state.mutex.lockUncancelable(global.io());
-        defer core_surface.renderer_state.mutex.unlock(global.io());
+        // Scrolling asks this on the app thread (id=pipe-lock-handoff).
+        core_surface.renderer_state.lockDemand(global.io());
+        defer core_surface.renderer_state.unlockDemand(global.io());
         return uiTerminalLocked(core_surface).screens.active_key == .alternate;
     }
 

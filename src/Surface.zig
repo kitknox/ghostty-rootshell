@@ -3126,8 +3126,10 @@ fn uiTerminalLockedConst(self: *const Surface) *const terminal.Terminal {
 pub fn setSmoothScrollOffset(self: *Surface, y_px: f64) !void {
     const offset = if (std.math.isFinite(y_px)) @max(0, y_px) else 0;
     {
-        self.renderer_state.mutex.lockUncancelable(global.io());
-        defer self.renderer_state.mutex.unlock(global.io());
+        // ROOTSHELL (id=pipe-lock-handoff): scrolling runs on the app thread,
+        // which must not wait out a flood of output.
+        self.renderer_state.lockDemand(global.io());
+        defer self.renderer_state.unlockDemand(global.io());
 
         const active = offset > 0;
         if (self.renderer_state.smooth_scroll_y_px == offset and
@@ -3149,8 +3151,8 @@ pub fn setRubberBandOffset(self: *Surface, y_px: f64) !void {
         break :offset @min(@max(y_px, -max_abs), max_abs);
     };
     {
-        self.renderer_state.mutex.lockUncancelable(global.io());
-        defer self.renderer_state.mutex.unlock(global.io());
+        self.renderer_state.lockDemand(global.io());
+        defer self.renderer_state.unlockDemand(global.io());
 
         if (self.renderer_state.rubber_band_y_px == offset) return;
         self.renderer_state.rubber_band_y_px = offset;
@@ -3164,8 +3166,8 @@ pub fn setRubberBandOffset(self: *Surface, y_px: f64) !void {
 pub fn scrollToRowSmooth(self: *Surface, row: usize, y_px: f64) !void {
     const offset = if (std.math.isFinite(y_px)) @max(0, y_px) else 0;
     {
-        self.renderer_state.mutex.lockUncancelable(global.io());
-        defer self.renderer_state.mutex.unlock(global.io());
+        self.renderer_state.lockDemand(global.io());
+        defer self.renderer_state.unlockDemand(global.io());
 
         const t: *terminal.Terminal = self.renderer_state.terminal;
 
@@ -4710,8 +4712,8 @@ pub fn scrollCallback(
     // log.info("SCROLL: delta_y={} delta_x={}", .{ y.delta, x.delta });
 
     {
-        self.renderer_state.mutex.lockUncancelable(global.io());
-        defer self.renderer_state.mutex.unlock(global.io());
+        self.renderer_state.lockDemand(global.io());
+        defer self.renderer_state.unlockDemand(global.io());
 
         // If we have an active mouse reporting mode, clear the selection.
         // The selection can occur if the user uses the shift mod key to
@@ -4960,8 +4962,8 @@ fn mouseShiftCapture(self: *const Surface, lock: bool) bool {
 /// Returns true if the mouse is currently captured by the terminal
 /// (i.e. reporting events).
 pub fn mouseCaptured(self: *Surface) bool {
-    self.renderer_state.mutex.lockUncancelable(global.io());
-    defer self.renderer_state.mutex.unlock(global.io());
+    self.renderer_state.lockDemand(global.io());
+    defer self.renderer_state.unlockDemand(global.io());
     return self.config.mouse_reporting and self.uiTerminalLockedConst().flags.mouse_event != .none;
 }
 
@@ -6086,8 +6088,8 @@ pub fn cursorPosCallback(
             try self.queueRender();
         }
 
-        self.renderer_state.mutex.lockUncancelable(global.io());
-        defer self.renderer_state.mutex.unlock(global.io());
+        self.renderer_state.lockDemand(global.io());
+        defer self.renderer_state.unlockDemand(global.io());
 
         // No mouse point so we don't highlight links
         self.renderer_state.mouse.point = null;
@@ -6110,8 +6112,8 @@ pub fn cursorPosCallback(
     self.mouse.over_link = false;
 
     // We are reading/writing state for the remainder
-    self.renderer_state.mutex.lockUncancelable(global.io());
-    defer self.renderer_state.mutex.unlock(global.io());
+    self.renderer_state.lockDemand(global.io());
+    defer self.renderer_state.unlockDemand(global.io());
 
     // Update our mouse state. We set this to null initially because we only
     // want to set it when we're not selecting or doing any other mouse

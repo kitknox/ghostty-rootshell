@@ -639,6 +639,10 @@ const output_coalesce_ms: u64 = 6;
 /// the output up. This timer only covers a link that stops before it does.
 const output_link_fallback_ms: u64 = 40;
 
+/// ROOTSHELL-COALESCE: the same for the next scroll step, which is at most
+/// one 60 Hz frame away unless scrolling just stopped.
+const output_scroll_fallback_ms: u64 = 18;
+
 /// ROOTSHELL-COALESCE: terminal output arrived. Output often comes as many
 /// small reads, and a frame update per read mostly builds frames nobody
 /// sees. So only note that output is pending and let one of these pick it
@@ -684,7 +688,14 @@ fn outputWakeupCallback(
         &t.loop,
         &t.output_c,
         &t.output_c_cancel,
-        if (link_ticking) output_link_fallback_ms else output_coalesce_ms,
+        // ROOTSHELL: while scroll steps keep coming, the next one draws the
+        // output too. Frames of its own would only delay those.
+        if (link_ticking)
+            output_link_fallback_ms
+        else if (t.renderer.scrollStepping())
+            output_scroll_fallback_ms
+        else
+            output_coalesce_ms,
         Thread,
         t,
         outputTimerCallback,

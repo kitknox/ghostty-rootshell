@@ -473,6 +473,11 @@ pub const ReadThread = struct {
                     log.info("read thread saw quit flag in tight loop", .{});
                     return;
                 }
+
+                // ROOTSHELL (id=pipe-lock-handoff): as in Exec.zig, hand the
+                // renderer state mutex off if the renderer or a scrolling
+                // app thread is waiting. This loop otherwise starves both.
+                io.renderer_state.yieldToDemand(global.io());
             }
 
             // Block until more data is available or we get a quit signal.

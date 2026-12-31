@@ -531,6 +531,7 @@ const DerivedConfig = struct {
 /// pane terminal (single-terminal model).
 pub const InitOptions = struct {
     initially_visible: bool = true,
+    allow_image_files: bool = false, // ROOTSHELL (id=image-file-media)
     tmux_backend: ?termio.Tmux.Config = null, // ROOTSHELL-TMUX (id=surface-initoptions-backend)
 };
 
@@ -837,6 +838,7 @@ pub fn initWithOptions(
             .renderer_wakeup = render_thread.output_wakeup,
             .renderer_mailbox = render_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+            .allow_image_files = opts.allow_image_files, // ROOTSHELL (id=image-file-media)
         });
     }
     // Outside the block, IO has now taken ownership of our temporary state
@@ -3246,6 +3248,14 @@ pub fn setBottomInset(self: *Surface, px: f64) !void {
     // schedule a render so the new overscan count takes effect.
     try self.resize(self.size.screen);
     try self.queueRender();
+}
+
+/// ROOTSHELL (id=image-file-media): whether Kitty graphics may name files,
+/// temporary files and shared memory on this device.
+pub fn setAllowImageFiles(self: *Surface, allowed: bool) void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    self.io.setAllowImageFiles(allowed);
 }
 
 // ROOTSHELL-PREDICT BEGIN (id=surface-prediction)

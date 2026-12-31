@@ -39,3 +39,6 @@ renderer_mailbox: *renderer.Thread.Mailbox,
 
 /// The mailbox for sending the surface messages.
 surface_mailbox: apprt.surface.Mailbox,
+
+/// ROOTSHELL (id=image-file-media): see Termio.allow_image_files.
+allow_image_files: bool = false,

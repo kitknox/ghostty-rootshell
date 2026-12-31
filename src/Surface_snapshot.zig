@@ -167,7 +167,7 @@ pub fn apply(self: *Surface, feeder: *Feeder, force: bool) ApplyResult {
         // The limit the snapshot was decoded within, when its restore was
         // made for this surface.
         next.setKittyGraphicsSizeLimit(io.alloc, io.config.image_storage_limit);
-        next.setKittyGraphicsLoadingLimits(.allWithTempDir(global.tmpDirPath()));
+        next.setKittyGraphicsLoadingLimits(io.imageLoadingLimits()); // ROOTSHELL (id=image-file-media)
 
         // Everything the renderer keeps from the old terminal is stale.
         next.flags.dirty.palette = true;

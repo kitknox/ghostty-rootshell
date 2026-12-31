@@ -539,6 +539,9 @@ typedef struct {
   bool wait_after_command;
   bool use_external_io;
   bool initially_visible;
+  // Whether Kitty graphics may name files, temporary files and shared memory
+  // on this device. Off by default: the reply tells the program which exist.
+  bool allow_image_files;
   ghostty_surface_context_e context;
 } ghostty_surface_config_s;
 
@@ -1688,6 +1691,9 @@ GHOSTTY_API void ghostty_surface_set_prediction_underline(ghostty_surface_t, boo
 // default). Off for a surface whose keys the app delivers to the program
 // itself: bindings and typing prediction still see each key.
 GHOSTTY_API void ghostty_surface_set_key_output(ghostty_surface_t, bool);
+// Change allow_image_files of a live surface. Output parsed after this returns
+// follows the new value.
+GHOSTTY_API void ghostty_surface_set_allow_image_files(ghostty_surface_t, bool);
 // Whether the key last given to ghostty_surface_key was taken by a binding
 // or suppressed by surface state (read-only mode, VT Keyboard Action Mode, or
 // an exited process) and did not go on to the program. Reads no surface.

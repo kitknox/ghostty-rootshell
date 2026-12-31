@@ -120,6 +120,12 @@ output_parsed_bytes: std.atomic.Value(u64) = .init(0),
 /// flooding with cursor resets.
 last_cursor_reset: ?std.Io.Timestamp = null,
 
+/// ROOTSHELL (id=image-file-media): whether Kitty graphics may name files,
+/// temporary files and shared memory on this device. Refused before the name
+/// is looked at, since any other answer tells a remote program what exists.
+/// Guarded by the renderer mutex.
+allow_image_files: bool = false,
+
 /// State we have for thread enter. This may be null if we don't need
 /// to keep track of any state or if its already been freed.
 thread_enter_state: ?*ThreadEnterState = null,
@@ -347,7 +353,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
                 .palette = .default,
             },
             .kitty_image_storage_limit = opts.config.image_storage_limit,
-            .kitty_image_loading_limits = .allWithTempDir(global.tmpDirPath()),
+            .kitty_image_loading_limits = imageLimits(opts.allow_image_files), // ROOTSHELL (id=image-file-media)
         };
     });
     errdefer term.deinit(alloc);
@@ -408,8 +414,26 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
             .handler = handler,
         }),
         .thread_enter_state = thread_enter_state,
+        .allow_image_files = opts.allow_image_files, // ROOTSHELL (id=image-file-media)
     };
 }
+
+// ROOTSHELL BEGIN (id=image-file-media)
+fn imageLimits(allow_files: bool) terminalpkg.kitty.graphics.LoadingImage.Limits {
+    return if (allow_files) .allWithTempDir(global.tmpDirPath()) else .direct;
+}
+
+/// The Kitty graphics media this surface's programs may use.
+pub fn imageLoadingLimits(self: *const Termio) terminalpkg.kitty.graphics.LoadingImage.Limits {
+    return imageLimits(self.allow_image_files);
+}
+
+/// The caller holds the renderer mutex.
+pub fn setAllowImageFiles(self: *Termio, allowed: bool) void {
+    self.allow_image_files = allowed;
+    self.terminal.setKittyGraphicsLoadingLimits(self.imageLoadingLimits());
+}
+// ROOTSHELL END (id=image-file-media)
 
 pub fn deinit(self: *Termio) void {
     self.backend.deinit();
@@ -612,7 +636,7 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
 
     // Set the image limits
     self.terminal.setKittyGraphicsSizeLimit(self.alloc, config.image_storage_limit);
-    self.terminal.setKittyGraphicsLoadingLimits(.allWithTempDir(global.tmpDirPath()));
+    self.terminal.setKittyGraphicsLoadingLimits(self.imageLoadingLimits()); // ROOTSHELL (id=image-file-media)
 
     // The config could have changed any of our colors so update mode 2031.
     // This is written directly rather than queued as a color_scheme_report
@@ -799,6 +823,19 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
 
     // If we reached here it means we're at a prompt, so we send a form-feed.
     try self.queueWrite(td, &[_]u8{0x0C}, false);
+}
+
+test "setAllowImageFiles turns off every medium but direct" {
+    const testing = std.testing;
+    var io: Termio = undefined;
+    io.allow_image_files = true;
+    io.terminal = try terminalpkg.Terminal.init(testing.io, testing.allocator, .{ .cols = 20, .rows = 3 });
+    defer io.terminal.deinit(testing.allocator);
+    io.terminal.setKittyGraphicsLoadingLimits(.allWithTempDir("/tmp"));
+
+    io.setAllowImageFiles(false);
+    try testing.expectEqual(terminalpkg.kitty.graphics.LoadingImage.Limits.direct, io.imageLoadingLimits());
+    try testing.expectEqual(terminalpkg.kitty.graphics.LoadingImage.Limits.direct, io.terminal.screens.active.kitty_images.image_limits);
 }
 
 test "clearScreen preserves the current line on an ordinary terminal" {

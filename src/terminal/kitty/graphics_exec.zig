@@ -1228,11 +1228,54 @@ fn encodeError(r: *Response, err: EncodeableError) void {
         error.TemporaryFileNotInTempDir => r.message = "EINVAL: temporary file not in temp dir",
         error.TemporaryFileNotNamedCorrectly => r.message = "EINVAL: temporary file not named correctly",
         error.UnsupportedFormat => r.message = "EINVAL: unsupported format",
-        error.UnsupportedMedium => r.message = "EINVAL: unsupported medium",
+        // ROOTSHELL (id=image-file-media): Kitty's text for a file it can't
+        // read. Programs that probe (ranger) fall back to direct data on EBADF only.
+        error.UnsupportedMedium => r.message = "EBADF:Failed to read image file",
         error.UnsupportedDepth => r.message = "EINVAL: unsupported pixel depth",
         error.DimensionsRequired => r.message = "EINVAL: dimensions required",
         error.DimensionsTooLarge => r.message = "EINVAL: dimensions too large",
     }
+}
+
+// ROOTSHELL (id=image-file-media)
+test "kittygfx refused media reply the same whether or not the file exists" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const name = "tty-graphics-protocol-image.data";
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = name, .data = "abc" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const existing = buf[0..try tmp_dir.dir.realPathFile(io, name, &buf)];
+
+    var t = try Terminal.init(io, alloc, .{ .rows = 5, .cols = 5 });
+    defer t.deinit(alloc);
+
+    for ([_]command.Transmission.Medium{ .file, .temporary_file, .shared_memory }) |medium| {
+        for ([_][]const u8{ existing, "/missing/tty-graphics-protocol", "/", "" }) |path| {
+            const transmission: command.Transmission = .{
+                .format = .rgb,
+                .medium = medium,
+                .width = 1,
+                .height = 1,
+                .image_id = 31,
+            };
+            for ([_]Command.Control{
+                .{ .query = transmission },
+                .{ .transmit = transmission },
+            }) |control| {
+                var cmd: Command = .{ .control = control, .data = try alloc.dupe(u8, path) };
+                defer cmd.deinit(alloc);
+                const resp = execute(io, alloc, &t, &cmd).?;
+                try testing.expectEqualStrings("EBADF:Failed to read image file", resp.message);
+            }
+        }
+    }
+
+    try tmp_dir.dir.access(io, name, .{});
+    try testing.expectEqual(0, t.screens.active.kitty_images.images.count());
 }
 
 test "kittygfx query validates image data" {

@@ -730,6 +730,10 @@ pub const Surface = struct {
         /// initial draw and avoid allocating a full-size swapchain first.
         initially_visible: bool = true,
 
+        /// ROOTSHELL (id=image-file-media): whether Kitty graphics may name
+        /// files, temporary files and shared memory on this device.
+        allow_image_files: bool = false,
+
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
     };
@@ -829,7 +833,10 @@ pub const Surface = struct {
             app.core_app,
             app,
             self,
-            .{ .initially_visible = opts.initially_visible },
+            .{
+                .initially_visible = opts.initially_visible,
+                .allow_image_files = opts.allow_image_files, // ROOTSHELL (id=image-file-media)
+            },
         );
         errdefer self.core_surface.deinit();
 
@@ -2702,6 +2709,12 @@ pub const CAPI = struct {
     /// typing prediction still see the key, and nothing is written.
     export fn ghostty_surface_set_key_output(surface: *Surface, enabled: bool) void {
         surface.core_surface.key_output = enabled;
+    }
+
+    /// ROOTSHELL (id=image-file-media): change allow_image_files of a live
+    /// surface. Output parsed after this returns follows the new value.
+    export fn ghostty_surface_set_allow_image_files(surface: *Surface, allowed: bool) void {
+        surface.core_surface.setAllowImageFiles(allowed);
     }
 
     /// Whether the key last given to ghostty_surface_key was taken by a

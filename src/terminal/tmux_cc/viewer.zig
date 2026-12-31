@@ -20,6 +20,7 @@ const mouse = @import("../mouse.zig");
 const osc = @import("../osc.zig"); // ROOTSHELL-TMUX (id=viewer-pane-osc): OSC 9;4 progress report type
 const device_attributes = @import("../device_attributes.zig"); // ROOTSHELL-TMUX (id=streamterm-tmux-passthrough): DA reply for wrapped queries
 const size_report = @import("../size_report.zig"); // ROOTSHELL-TMUX (id=streamterm-tmux-passthrough): pixel-size reply for wrapped queries
+const build_options = @import("terminal_options");
 const TerminalStream = @import("../stream_terminal.zig").Stream;
 const TerminalStreamHandler = @import("../stream_terminal.zig").Handler;
 const Layout = @import("layout.zig").Layout;
@@ -1196,8 +1197,8 @@ pub const Viewer = struct {
         /// from `ESC P tmux; ...` passthrough envelopes seen in this pane's live
         /// `%output` (e.g. yazi's wrapped Kitty graphics). The pane handler can
         /// only buffer (it has no Stream reference), so it appends here via the
-        /// `dcs_passthrough` effect; `receivedOutput` re-feeds them through the
-        /// pane stream after the `%output` feed so the wrapped sequence takes
+        /// `dcs_passthrough` effect; `applyOutput` re-feeds them through the
+        /// pane stream when the envelope closes so the wrapped sequence takes
         /// effect. Only `pane.stream` (live output) installs the effect; capture
         /// replays use throwaway readonly streams, so history is unaffected.
         replay: std.ArrayList(u8) = .empty,
@@ -5736,7 +5737,7 @@ pub const Viewer = struct {
     /// mid-multibyte `%output` split; the "random diamonds"). When not clean we
     /// defer: bytes stay buffered and drain on a later clean boundary. Bounded so
     /// a pathological nested envelope can't loop forever. Shared by the live
-    /// `receivedOutput` path and the idle `flushAllDeferredPanes` path so deferred
+    /// `applyOutput` path and the idle `flushAllDeferredPanes` path so deferred
     /// image data is not stranded on an idle session. ROOTSHELL-TMUX
     /// (id=streamterm-tmux-passthrough)
     fn replayPanePassthrough(self: *Viewer, pane: *Pane, id: usize) void {
@@ -5814,6 +5815,32 @@ pub const Viewer = struct {
         }) catch dropStaged(alloc, pane, id);
     }
 
+    /// Feed one record to the pane stream, replaying each `ESC P tmux; ...`
+    /// envelope as it closes. A wrapped image is placed at the cursor, so it has
+    /// to run before the rest of the record moves the cursor away.
+    /// ROOTSHELL-TMUX (id=streamterm-tmux-passthrough)
+    fn applyOutput(self: *Viewer, pane: *Pane, id: usize, data: []const u8) void {
+        const stream = &pane.stream;
+        var rest = data;
+        while (rest.len > 0) {
+            // Ask for ground only once a DCS is open (or a sequence was cut by
+            // the previous record), because it slows down ordinary output.
+            const mid_sequence = stream.parser.state != .ground;
+            const stop = stream.nextSliceUntil(
+                rest,
+                .initOne(if (mid_sequence) .ground else .dcs_start),
+            ) orelse return;
+            rest = rest[stop.consumed..];
+
+            // Back-to-back envelopes can carry one inner sequence between them,
+            // so they replay together. Nothing moves the cursor in between. Only
+            // the start is checked, because the record can end inside the opener.
+            if (mid_sequence and !std.mem.startsWith(u8, rest, "\x1bP")) {
+                self.replayPanePassthrough(pane, id);
+            }
+        }
+    }
+
     /// Apply everything staged for this pane, in arrival order, under a held
     /// renderer lock. The ONLY place staged work reaches the pane terminal, so
     /// output/resize ordering and title detection live in one spot.
@@ -5830,9 +5857,9 @@ pub const Viewer = struct {
         var off: usize = 0;
         for (pane.staged.items) |op| switch (op) {
             .output => |len| {
-                pane.stream.nextSlice(pane.pending_vt.items[off..][0..len]);
+                self.applyOutput(pane, pane_id, pane.pending_vt.items[off..][0..len]);
                 off += len;
-                // Drain recovered `ESC Ptmux;` passthrough HERE, not after the
+                // Anything the record left buffered drains HERE, not after the
                 // whole journal: a wrapped cursor move or image placement that
                 // preceded a resize must execute on the grid it was written
                 // for. Replays only at a clean stream boundary, so bytes that
@@ -6099,8 +6126,8 @@ pub const Viewer = struct {
 
     /// `dcs_passthrough` effect installed on each pane's live stream: buffer the
     /// recovered (un-doubled) inner bytes of an `ESC P tmux; ...` envelope for
-    /// replay through the pane stream after the `%output` feed (see the drain
-    /// in `receivedOutput`). Recovers the owning `Pane` from the handler's
+    /// replay through the pane stream once the envelope closes (see
+    /// `applyOutput`). Recovers the owning `Pane` from the handler's
     /// terminal pointer (always `pane.terminal`, set by `vtStream`).
     /// ROOTSHELL-TMUX (id=streamterm-tmux-passthrough)
     fn paneDcsPassthrough(handler: *TerminalStreamHandler, data: []const u8) void {
@@ -6522,7 +6549,7 @@ pub const Viewer = struct {
         pane.stream.handler.effects.clipboard_write = &paneClipboardWrite;
         // Unwrap+replay `ESC P tmux; ...` passthrough DCS (wrapped Kitty graphics /
         // OSC / queries from apps that detect $TMUX). The handler buffers recovered
-        // bytes onto `pane.replay`; the drain in `receivedOutput` re-feeds them.
+        // bytes onto `pane.replay`; `applyOutput` re-feeds them.
         // ROOTSHELL-TMUX (id=streamterm-tmux-passthrough)
         pane.stream.handler.effects.dcs_passthrough = &paneDcsPassthrough;
         // Answer DA / pixel-size queries the pane app sends. These matter for apps
@@ -14549,6 +14576,143 @@ test "output batch: an envelope terminator split across records still replays fi
         .{ .out = "\\134" },
         .{ .out = "text" },
     });
+}
+
+/// A wrapped one-cell Kitty transmit-and-place that leaves the cursor alone,
+/// as an octal-escaped `%output` payload. `id` is the image id.
+fn wrappedImage(comptime id: []const u8) []const u8 {
+    return "\\033Ptmux;\\033\\033_Ga=T,t=d,f=24,s=1,v=1,c=1,r=1,C=1,q=2,p=1,i=" ++
+        id ++ ";////\\033\\033\\134\\033\\134";
+}
+
+/// Feed each record to pane 0 as one `%output`, all in one batch, then check
+/// where each image sits (`null` = not placed) and what the screen reads.
+fn expectWrappedImages(
+    records: []const []const u8,
+    images: []const struct { id: u32, at: ?struct { x: usize, y: usize } },
+    screen: []const u8,
+) !void {
+    var viewer = try Viewer.init(testing.io, testing.allocator, 80, 24);
+    defer viewer.deinit();
+    try driveStartupOneWindow(&viewer);
+    const pane = viewer.panes.get(0).?;
+    pane.initialized = true;
+    // Placements need a known cell size.
+    pane.terminal.width_px = 800;
+    pane.terminal.height_px = 480;
+
+    viewer.beginBatch();
+    _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = "\\033[H\\033[2J" } } });
+    for (records) |data| {
+        _ = viewer.next(.{ .tmux = .{ .output = .{ .pane_id = 0, .data = data } } });
+    }
+    viewer.endBatch();
+    viewer.flushAllDeferredPanes(null, 0);
+
+    const active = pane.terminal.screens.active;
+    for (images) |image| {
+        const placement = active.kitty_images.placements.get(.{
+            .image_id = image.id,
+            .placement_id = .{ .tag = .external, .id = 1 },
+        });
+        const at = image.at orelse {
+            try testing.expect(placement == null);
+            continue;
+        };
+        const pin = (placement orelse return error.ImageNotPlaced).location.pin.*;
+        const point = active.pages.pointFromPin(.active, pin).?.active;
+        try testing.expectEqual(at.x, @as(usize, point.x));
+        try testing.expectEqual(at.y, @as(usize, point.y));
+    }
+
+    const got = try active.dumpStringAlloc(testing.allocator, .{ .active = .{} });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(screen, std.mem.trimEnd(u8, got, "\n"));
+}
+
+// OpenCode moves the cursor, places an image through an envelope, then moves on
+// and draws text, all in one record. The image belongs where the cursor was when
+// its envelope arrived, not where the record left it.
+// ROOTSHELL-TMUX (id=streamterm-tmux-passthrough)
+test "passthrough order: an image lands where the cursor was" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    try expectWrappedImages(
+        &.{"\\033[3;5H" ++ (comptime wrappedImage("7")) ++ "\\033[1;1Htext"},
+        &.{.{ .id = 7, .at = .{ .x = 4, .y = 2 } }},
+        "text",
+    );
+}
+
+test "passthrough order: an envelope split across records keeps its place" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const image = comptime wrappedImage("7");
+    // Every split outside an octal escape, which tmux never divides. The euro
+    // sign before the envelope is split too.
+    const all = "\\033[3;5H\xE2\x82\xAC" ++ image ++ "\\033[1;1Htext";
+    var i: usize = 1;
+    while (i < all.len) : (i += 1) {
+        const from = i -| 3;
+        if (std.mem.findScalar(u8, all[from..i], '\\') != null) continue;
+        errdefer std.debug.print("split at {}\n", .{i});
+        try expectWrappedImages(
+            &.{ all[0..i], all[i..] },
+            &.{.{ .id = 7, .at = .{ .x = 5, .y = 2 } }},
+            "text\n\n    \xE2\x82\xAC",
+        );
+    }
+}
+
+test "passthrough order: two images in one record keep their own places" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    try expectWrappedImages(
+        &.{"\\033[3;5H" ++ (comptime wrappedImage("7")) ++
+            "\\033[6;9H" ++ (comptime wrappedImage("8")) ++ "\\033[1;1Htext"},
+        &.{
+            .{ .id = 7, .at = .{ .x = 4, .y = 2 } },
+            .{ .id = 8, .at = .{ .x = 8, .y = 5 } },
+        },
+        "text",
+    );
+}
+
+test "passthrough order: a delete then a new placement" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    try expectWrappedImages(
+        &.{
+            "\\033[3;5H" ++ (comptime wrappedImage("7")) ++ (comptime wrappedImage("8")),
+            "\\033Ptmux;\\033\\033_Ga=d,d=i,i=7,q=2\\033\\033\\134\\033\\134" ++
+                "\\033[6;9H" ++
+                "\\033Ptmux;\\033\\033_Ga=p,i=8,p=1,c=1,r=1,C=1,q=2\\033\\033\\134\\033\\134" ++
+                "\\033[1;1Htext",
+        },
+        &.{
+            .{ .id = 7, .at = null },
+            .{ .id = 8, .at = .{ .x = 8, .y = 5 } },
+        },
+        "text",
+    );
+}
+
+// One inner sequence may span back-to-back envelopes, so those replay together,
+// also when a record ends inside either of them.
+test "passthrough order: a sequence split over adjacent envelopes" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+    const first = "\\033[3;5H" ++
+        "\\033Ptmux;\\033\\033_Ga=T,t=d,f=24,s=1,v=1,c=1,r=1,C=1,q=2,p=1,\\033\\134";
+    const all = first ++ "\\033Ptmux;i=7;////\\033\\033\\134\\033\\134" ++ "\\033[1;1Htext";
+    var i: usize = 1;
+    while (i <= all.len) : (i += 1) {
+        if (std.mem.findScalar(u8, all[i -| 3..i], '\\') != null) continue;
+        // Up to the next ESC, a cursor move could still follow instead of
+        // another envelope, so the first half can't wait.
+        if (i == first.len or i == first.len + "\\033".len) continue;
+        errdefer std.debug.print("split at {}\n", .{i});
+        try expectWrappedImages(
+            &.{ all[0..i], all[i..] },
+            &.{.{ .id = 7, .at = .{ .x = 4, .y = 2 } }},
+            "text",
+        );
+    }
 }
 
 // A snapshot that waits on the renderer sits in front of the journal, so it must

@@ -1137,6 +1137,9 @@ pub const Handler = struct {
                 pt.phase = .active;
                 self.dcs_ground_request = false;
                 self.dcs_pending_esc = false;
+                // The DCS handler sees none of the envelope from here, not even
+                // its terminator, so close it now or the next hook finds it open.
+                self.dcs_handler.deinit();
             } else {
                 pt.phase = .confirming;
             }
@@ -7708,6 +7711,34 @@ test "tmux passthrough: doubled ESC ESC backslash does not terminate early" {
     // the doubled `\`; the un-doubler must keep going to the real terminator.
     s.nextSlice("\x1bPtmux;\x1b\x1b\\Z\x1b\\");
     try testing.expectEqualStrings("\x1b\\Z", S.recovered.items);
+}
+
+test "tmux passthrough: a DCS after an envelope still runs" {
+    if (comptime !build_options.tmux_control_mode) return error.SkipZigTest;
+
+    var t: Terminal = try .init(testing.io, testing.allocator, .{ .cols = 10, .rows = 10 });
+    defer t.deinit(testing.allocator);
+
+    const S = struct {
+        var replies: usize = 0;
+        fn writePty(_: *Handler, _: []const u8) void {
+            replies += 1;
+        }
+    };
+    S.replies = 0;
+
+    var handler: Handler = .init(&t);
+    handler.effects.write_pty = &S.writePty;
+    var s: Stream = .init(.{ .allocator = testing.allocator, .handler = handler });
+    defer s.deinit();
+
+    // Each way an envelope can end, followed by a DECRQSS that expects a reply.
+    for ([_][]const u8{ "\x1b\\", "\x9C", "\x18" }, 1..) |end, count| {
+        s.nextSlice("\x1bPtmux;x");
+        s.nextSlice(end);
+        s.nextSlice("\x1bP$qm\x1b\\");
+        try testing.expectEqual(count, S.replies);
+    }
 }
 
 test "tmux passthrough: split across feeds reassembles" {

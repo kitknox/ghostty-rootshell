@@ -38,17 +38,6 @@ pub fn create(b: *std.Build, opts: Options) ?*MetallibStep {
         },
         else => return null,
     };
-    const platform_version_arg = switch (opts.target.result.os.tag) {
-        .macos => "-mmacos-version-min",
-        .ios, .maccatalyst => switch (opts.target.result.abi) {
-            .simulator => "-mios-simulator-version-min",
-            else => "-mios-version-min",
-        },
-        // visionOS metal compiler doesn't support version-min flags yet
-        .visionos => null,
-        else => null,
-    };
-
     const self = b.allocator.create(MetallibStep) catch @panic("OOM");
 
     const min_version = if (opts.target.query.os_version_min) |v|
@@ -60,6 +49,22 @@ pub fn create(b: *std.Build, opts: Options) ?*MetallibStep {
         else => unreachable,
     };
 
+    const platform_version_arg = switch (opts.target.result.os.tag) {
+        .macos => b.fmt("-mmacos-version-min={s}", .{min_version}),
+        .ios, .maccatalyst => switch (opts.target.result.abi) {
+            .simulator => b.fmt("-mios-simulator-version-min={s}", .{min_version}),
+            else => b.fmt("-mios-version-min={s}", .{min_version}),
+        },
+        // metal has no version-min flag for visionOS. Without a target it
+        // builds for the device at the SDK's own version, which the simulator
+        // and older visionOS releases refuse to load.
+        .visionos => b.fmt("--target=air64-apple-xros{s}{s}", .{
+            min_version,
+            if (opts.target.result.abi == .simulator) "-simulator" else "",
+        }),
+        else => unreachable,
+    };
+
     const run_ir = RunStep.create(
         b,
         b.fmt("metal {s}", .{opts.name}),
@@ -68,12 +73,7 @@ pub fn create(b: *std.Build, opts: Options) ?*MetallibStep {
     const output_ir = run_ir.addOutputFileArg(b.fmt("{s}.ir", .{opts.name}));
     run_ir.addArgs(&.{"-c"});
     for (opts.sources) |source| run_ir.addFileArg(source);
-    if (platform_version_arg) |arg| {
-        run_ir.addArgs(&.{b.fmt(
-            "{s}={s}",
-            .{ arg, min_version },
-        )});
-    }
+    run_ir.addArg(platform_version_arg);
 
     const run_lib = RunStep.create(
         b,

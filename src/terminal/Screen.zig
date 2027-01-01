@@ -3158,6 +3158,15 @@ pub const SelectLine = struct {
     /// state changing a boundary. State changing is ANY state
     /// change.
     semantic_prompt_boundary: bool = true,
+
+    /// Keep regex links separate from explicit OSC 8 labels.
+    hyperlink_boundary: bool = false,
+
+    fn sameContent(self: SelectLine, origin: Cell, cell: Cell) bool {
+        if (self.semantic_prompt_boundary and origin.semantic_content != cell.semantic_content) return false;
+        if (self.hyperlink_boundary and origin.hyperlink != cell.hyperlink) return false;
+        return true;
+    }
 };
 
 /// Select the line under the given point. This will select across soft-wrapped
@@ -3167,16 +3176,10 @@ pub const SelectLine = struct {
 pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
     _ = self;
 
-    // Get the current point semantic prompt state since that determines
-    // boundary conditions too. This makes it so that line selection can
-    // only happen within the same prompt state. For example, if you triple
-    // click output, but the shell uses spaces to soft-wrap to the prompt
-    // then the selection will stop prior to the prompt. See issue #1329.
-    const semantic_prompt_state: ?Cell.SemanticContent = state: {
-        if (!opts.semantic_prompt_boundary) break :state null;
-        const rac = opts.pin.rowAndCell();
-        break :state rac.cell.semantic_content;
-    };
+    // Respect transitions in prompt state (issue #1329) and, for link
+    // matching, transitions between plain text and explicit hyperlinks.
+    const origin = opts.pin.rowAndCell().cell.*;
+    const check_boundary = opts.semantic_prompt_boundary or opts.hyperlink_boundary;
 
     // The real start of the row is the first row in the soft-wrap.
     const start_pin: Pin = start_pin: {
@@ -3184,13 +3187,13 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
         var it_prev: Pin = it.next().?; // skip self
 
         // First, check the current row for semantic boundaries before the clicked position.
-        if (semantic_prompt_state) |v| {
+        if (check_boundary) {
             const row = it_prev.rowAndCell().row;
             const cells = it_prev.node.page().getCells(row);
             // Scan backwards from clicked position to find where our content starts
             for (0..opts.pin.x + 1) |i| {
                 const x_rev = opts.pin.x - i;
-                if (cells[x_rev].semantic_content != v) {
+                if (!opts.sameContent(origin, cells[x_rev])) {
                     var copy = it_prev;
                     copy.x = @intCast(x_rev + 1);
                     break :start_pin copy;
@@ -3211,14 +3214,14 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
                 break :start_pin copy;
             }
 
-            if (semantic_prompt_state) |v| {
+            if (check_boundary) {
                 // We need to check every cell in this row in reverse
                 // order since we're going up and back.
                 const cells = p.node.page().getCells(row);
                 for (0..cells.len) |x| {
                     const x_rev = cells.len - 1 - x;
                     const cell = cells[x_rev];
-                    if (cell.semantic_content != v) break :start_pin it_prev;
+                    if (!opts.sameContent(origin, cell)) break :start_pin it_prev;
                     it_prev = p;
                     it_prev.x = @intCast(x_rev);
                 }
@@ -3240,7 +3243,7 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
         while (it.next()) |p| {
             const row = p.rowAndCell().row;
 
-            if (semantic_prompt_state) |v| {
+            if (check_boundary) {
                 // We need to check every cell in this row
                 const cells = p.node.page().getCells(row);
 
@@ -3253,7 +3256,7 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
                 // col doesn't match then we end at the end of the prior
                 // row. But if this is the first row, we can't go back,
                 // so we scan forward to find where our content ends.
-                if (start_offset == 0 and cells[0].semantic_content != v) {
+                if (start_offset == 0 and !opts.sameContent(origin, cells[0])) {
                     var prev = p.up(1).?;
                     prev.x = prev.node.cols() - 1;
                     break :end_pin prev;
@@ -3261,7 +3264,7 @@ pub fn selectLine(self: *const Screen, opts: SelectLine) ?Selection {
 
                 // For every other case, we end at the prior cell.
                 for (start_offset.., cells[start_offset..]) |x, cell| {
-                    if (cell.semantic_content != v) {
+                    if (!opts.sameContent(origin, cell)) {
                         var copy = p;
                         copy.x = @intCast(x - 1);
                         break :end_pin copy;

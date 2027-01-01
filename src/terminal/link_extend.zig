@@ -14,6 +14,8 @@ const Allocator = std.mem.Allocator;
 const page = @import("page.zig");
 const size = @import("size.zig");
 const point = @import("point.zig");
+const ScreenSet = @import("ScreenSet.zig");
+const Style = @import("style.zig").Style;
 const url = @import("../config/url.zig");
 
 /// A detected logical column window within the terminal grid.
@@ -131,25 +133,6 @@ pub fn detectColumnWindow(
     return .{ .left = left, .right = right };
 }
 
-/// Check if a match ending at column `end_x` is at the right boundary
-/// of the column window.
-///
-/// Returns true only if `end_x` is at or past `window.right`, meaning
-/// the content genuinely fills the window to the right edge. This
-/// indicates the text likely wrapped to the next row.
-///
-/// Note: trailing whitespace padding (as tmux adds) does NOT count as
-/// being "at the boundary." A short line like "/tmp/foo" padded with
-/// spaces to fill the pane width is NOT at the boundary.
-pub fn isAtRightBoundary(
-    cells: []const page.Cell,
-    end_x: size.CellCountInt,
-    window: ColumnWindow,
-) bool {
-    _ = cells;
-    return end_x >= window.right;
-}
-
 /// Maximum number of rows to extend a match across.
 pub const max_extend_rows: usize = 15;
 
@@ -165,16 +148,265 @@ pub fn hasUrlScheme(text: []const u8) bool {
     return false;
 }
 
+/// Returns true if text in `window` soft-wraps from this row to the next.
+///
+/// Trust the primary screen even when the last cell is a space. On the
+/// alternate screen a TUI can leave stale flags after a resize and redraw.
+pub fn softWraps(screen: ScreenSet.Key, row: page.Row, cells: []const page.Cell, window: ColumnWindow) bool {
+    if (!row.wrap or @as(usize, window.right) + 1 < cells.len) return false;
+    if (screen == .primary) return true;
+    const last = cells[cells.len - 1];
+    return last.wide == .spacer_head or last.wide == .spacer_tail or last.codepoint() > ' ';
+}
+
+/// Both halves of a wide glyph map to the codepoint in its first cell.
+pub fn glyphColumn(cells: []const page.Cell, x: size.CellCountInt) size.CellCountInt {
+    if (x > 0 and x < cells.len and cells[x].wide == .spacer_tail and cells[x - 1].wide == .wide)
+        return x - 1;
+    return x;
+}
+
+/// Returns the scheme that `text` ends with, such as "https://", if a URL can
+/// break there. TUIs also break before the slashes. The URL regex needs more
+/// than a scheme, so it can't find these.
+pub fn trailingScheme(text: []const u8) ?[]const u8 {
+    const slashes = text.len - std.mem.trimEnd(u8, text, "/").len;
+    if (slashes > 2) return null;
+    for (url.scheme_prefixes) |scheme| {
+        if (!std.mem.endsWith(u8, scheme, "://")) continue;
+        const prefix = scheme[0 .. scheme.len - 2 + slashes];
+        // Without the slashes this is a scheme too, so any text could follow.
+        if (slashes < 2 and std.mem.eql(u8, scheme, "ssh://")) continue;
+        if (text.len < prefix.len) continue;
+        const start = text.len - prefix.len;
+        if (start > 0 and std.ascii.isAlphanumeric(text[start - 1])) continue;
+        if (std.ascii.eqlIgnoreCase(text[start..], prefix)) return text[start..];
+    }
+    return null;
+}
+
+/// One row of a column window, used to decide whether a URL continues from
+/// one row to the next. The click and highlight paths must share this rule.
+pub const UrlRow = struct {
+    cells: []const page.Cell,
+    window: ColumnWindow,
+    link_osc8: bool,
+    /// The first and last runs of adjacent, non-blank, same-style cells.
+    first: ?Run,
+    last: ?Run,
+
+    /// The widest right margin to allow for in text that a TUI indents.
+    const max_margin = 4;
+
+    const Run = struct {
+        left: size.CellCountInt,
+        right: size.CellCountInt,
+        style: ?Style,
+    };
+
+    /// The column where the URL leaves one row and resumes on the next.
+    pub const Join = struct {
+        right: size.CellCountInt,
+        left: size.CellCountInt,
+    };
+
+    /// `source` resolves styles: a Pin on this row or a slice of styles.
+    pub fn init(cells: []const page.Cell, window: ColumnWindow, source: anytype, link_osc8: bool) UrlRow {
+        var result: UrlRow = .{ .cells = cells, .window = window, .link_osc8 = link_osc8, .first = null, .last = null };
+        var left = window.left;
+        while (left < window.right and isBlank(cells[left])) left += 1;
+        if (isBlank(cells[left])) return result;
+        var right = window.right;
+        while (isBlank(cells[right])) right -= 1;
+
+        const id = cells[left].style_id;
+        var first_right = left;
+        while (first_right < right and sameRun(cells[first_right + 1], id, link_osc8)) first_right += 1;
+        result.first = .{ .left = left, .right = first_right, .style = styleAt(cells, left, source) };
+
+        const last_id = cells[right].style_id;
+        var last_left = right;
+        while (last_left > left and sameRun(cells[last_left - 1], last_id, link_osc8)) last_left -= 1;
+        result.last = .{ .left = last_left, .right = right, .style = styleAt(cells, right, source) };
+        return result;
+    }
+
+    /// Returns where the rows join if `next` continues a URL in `self`.
+    /// Neither row may be soft-wrapped.
+    pub fn join(self: UrlRow, next: UrlRow, screen: ScreenSet.Key, wrap: bool) ?Join {
+        const from = self.last orelse return null;
+        const to = next.first orelse return null;
+        // A trailing space in the same run can be a real word boundary.
+        // Only veto this seam. A padded row with a stale wrap flag can
+        // still receive a URL from above or precede a new one below.
+        if (wrap and self.window.right + 1 == self.cells.len and from.right < self.window.right) {
+            const padding = self.cells[from.right + 1];
+            if (padding.codepoint() == ' ' and padding.style_id == self.cells[from.right].style_id) return null;
+        }
+        // An explicit hyperlink owns its label even at a pane boundary.
+        if (self.link_osc8 and (self.cells[from.right].hyperlink or next.cells[to.left].hyperlink)) return null;
+        if (startsWithScheme(next.cells[to.left .. @as(usize, next.window.right) + 1])) return null;
+
+        // The regex drops sentence punctuation. Only put it back if it
+        // belongs to the same styled run as the preceding URL text. The
+        // surrounding prose can share a color across the line break.
+        var x = from.right;
+        while (x > self.window.left) : (x -= 1) {
+            const cp = self.cells[x].codepoint();
+            if (cp > 127 or std.mem.indexOfScalar(u8, url.trailing_punctuation, @intCast(cp)) == null) break;
+            if (!sameStyle(self.cells[x - 1], self.cells[x].style_id, self.link_osc8)) return null;
+        }
+
+        // A word in a paragraph can look like a continuation, including
+        // after a slash or period. Ignore indentation and trailing padding
+        // when checking whether the surrounding prose shares the style.
+        const indent = self.first.?.left;
+        const full_width = screen == .alternate and
+            from.right == self.window.right and to.left == next.window.left;
+        const separator = self.cells[from.right].codepoint();
+        const sentence_end = x < from.right and !next.continuesSeparator(separator);
+        // "com/path" after a hostname dot and "path/here" after a slash
+        // provide evidence of a URL even when the following prose shares
+        // its color. Still require the normal margin and fit checks below.
+        const continues_path = (separator == '/' or (separator == '.' and self.endsInHost())) and
+            next.hasPathSeparator();
+        if ((!full_width or sentence_end) and !continues_path) {
+            if (from.left > indent and
+                sameStyle(self.cells[from.left - 1], self.cells[from.left].style_id, self.link_osc8)) return null;
+            if (to.right < next.last.?.right and
+                sameStyle(next.cells[to.right + 1], next.cells[to.right].style_id, self.link_osc8)) return null;
+        }
+
+        // A full-screen program can position each row itself, so text that
+        // fills the window may continue below. On the primary screen we'd have
+        // the soft-wrap flag, so there the line ended exactly at the edge.
+        // tmux keeps the flag in some redraws, but not when scrolling back.
+        if (full_width) {
+            return .{ .right = self.window.right, .left = next.window.left };
+        }
+
+        // TUIs wrap text themselves, inside their own margins. Require the
+        // same explicit style, and a position that a wrapped line can have:
+        // from the indent of the row above up to the start of the URL.
+        const style = from.style orelse return null;
+        if (!std.meta.eql(style, to.style orelse return null)) return null;
+        if (to.left < indent or to.left > from.left) return null;
+
+        // The right margin isn't visible, and can be wider than the left.
+        const margin: size.CellCountInt = if (indent > self.window.left) max_margin else 0;
+        const gap = self.window.right - from.right;
+        if (isBreak(self.cells[from.right])) {
+            // Wrapped after a separator, if the next chunk wouldn't have fit.
+            var end = to.left;
+            while (end < to.right and !isBreak(next.cells[end])) end += 1;
+            while (end < to.right and isBreak(next.cells[end + 1])) end += 1;
+            if (end - to.left + 1 + margin <= gap) return null;
+        } else {
+            // A mid-word split needs a full row.
+            if (gap > margin) return null;
+        }
+        return .{ .right = from.right, .left = to.left };
+    }
+
+    fn isBlank(cell: page.Cell) bool {
+        // A wide glyph occupies both columns even though only its first
+        // cell contributes bytes to the URL.
+        return cell.wide != .spacer_tail and cell.codepoint() <= ' ';
+    }
+
+    fn sameRun(cell: page.Cell, id: anytype, link_osc8: bool) bool {
+        return !isBlank(cell) and sameStyle(cell, id, link_osc8);
+    }
+
+    fn sameStyle(cell: page.Cell, id: anytype, link_osc8: bool) bool {
+        return !(link_osc8 and cell.hyperlink) and cell.style_id == id;
+    }
+
+    // A dot after a path or query is more likely to end a sentence.
+    fn endsInHost(self: UrlRow) bool {
+        const run = self.last.?;
+        var i = run.right;
+        while (i > run.left) {
+            i -= 1;
+            switch (self.cells[i].codepoint()) {
+                '/' => return i - run.left >= 2 and self.cells[i - 1].codepoint() == '/' and
+                    self.cells[i - 2].codepoint() == ':',
+                '?', '#', ':' => return false,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn hasPathSeparator(self: UrlRow) bool {
+        const run = self.first.?;
+        for (self.cells[run.left .. @as(usize, run.right) + 1], 0..) |cell, i| {
+            if (cell.codepoint() == '/') return i > 0;
+        }
+        return false;
+    }
+
+    // A scheme, port or query can split right after punctuation even
+    // when the whole command has the same foreground/background color.
+    fn continuesSeparator(self: UrlRow, separator: u21) bool {
+        const run = self.first.?;
+        const first = self.cells[run.left].codepoint();
+        if (separator == ':') return first == '/' or (first >= '0' and first <= '9');
+        if (separator == '?') {
+            for (self.cells[run.left .. @as(usize, run.right) + 1]) |cell| {
+                if (cell.codepoint() == '=' or cell.codepoint() == '&') return true;
+            }
+        }
+        return false;
+    }
+
+    fn styleAt(cells: []const page.Cell, x: size.CellCountInt, source: anytype) ?Style {
+        if (cells[x].style_id == 0) return null;
+        if (@typeInfo(@TypeOf(source)) == .pointer) return source[x];
+        return source.style(&cells[x]);
+    }
+
+    /// Characters in a URL that TUI word wrapping commonly breaks after.
+    fn isBreak(cell: page.Cell) bool {
+        return switch (cell.codepoint()) {
+            '/', '?', '-', '.', ':', '!', ',', ';' => true,
+            else => false,
+        };
+    }
+
+    fn startsWithScheme(cells: []const page.Cell) bool {
+        for (url.scheme_prefixes) |scheme| {
+            if (cells.len < scheme.len) continue;
+            for (scheme, cells[0..scheme.len]) |ch, cell| {
+                const cp = cell.codepoint();
+                if (cp > 127 or std.ascii.toLower(@intCast(cp)) != ch) break;
+            } else return true;
+        }
+        return false;
+    }
+};
+
+/// Cursor movement can leave gaps without printing spaces. Keep these
+/// gaps and explicit OSC 8 labels as separators in both matchers. Wide
+/// character spacers have no text of their own.
+pub fn urlCodepoint(cell: page.Cell, link_osc8: bool) ?u21 {
+    if (cell.wide == .spacer_head or cell.wide == .spacer_tail) return null;
+    if (link_osc8 and cell.hyperlink) return 0; // Even a path containing spaces must stop here.
+    if (cell.codepoint() == 0) return ' ';
+    return cell.codepoint();
+}
+
 /// Extract text from cells within a column window into a writer,
 /// and optionally record coordinate mappings.
 ///
 /// For each cell in [window.left .. window.right], writes the codepoint
-/// (and any grapheme data) to the writer. Skips null (0) codepoints.
+/// (and any grapheme data) to the writer.
 ///
 /// If `coord_map` is provided, appends one coordinate entry per UTF-8
 /// byte written, mapping back to the viewport (x, y) position.
 pub fn extractWindowText(
     writer: anytype,
+    link_osc8: bool,
     cells_raw: []const page.Cell,
     cells_grapheme: []const []const u21,
     window: ColumnWindow,
@@ -188,15 +420,14 @@ pub fn extractWindowText(
     var x: size.CellCountInt = window.left;
     while (x < end) : (x += 1) {
         const cell = cells_raw[x];
-        const cp = cell.codepoint();
-        if (cp == 0) continue;
+        const cp = urlCodepoint(cell, link_osc8) orelse continue;
 
         // Write the main codepoint.
         var len: usize = std.unicode.utf8CodepointSequenceLength(cp) catch continue;
         try writer.print("{u}", .{cp});
 
         // Write grapheme data if present.
-        if (cell.hasGrapheme()) {
+        if (cp != 0 and cell.hasGrapheme()) {
             for (cells_grapheme[x]) |gcp| {
                 len += std.unicode.utf8CodepointSequenceLength(gcp) catch continue;
                 try writer.print("{u}", .{gcp});
@@ -216,6 +447,29 @@ pub fn extractWindowText(
 // ============================================================
 // Tests
 // ============================================================
+
+test "extractWindowText preserves gaps but skips wide character spacers" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var wide = page.Cell.init('界');
+    wide.wide = .wide;
+    const cells = [_]page.Cell{
+        wide, .{ .wide = .spacer_tail }, page.Cell.init('a'), .{}, page.Cell.init('b'),
+    };
+    const graphemes: [cells.len][]const u21 = @splat(&.{});
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    var map: std.ArrayList(point.Coordinate) = .empty;
+    defer map.deinit(alloc);
+    try extractWindowText(&text.writer, true, &cells, &graphemes, .{
+        .left = 0,
+        .right = cells.len - 1,
+    }, 0, .{ .alloc = alloc, .map = &map });
+    try testing.expectEqualStrings("界a b", text.writer.buffered());
+    try testing.expectEqual(text.writer.buffered().len, map.items.len);
+    try testing.expectEqual(2, map.items["界".len].x);
+    try testing.expectEqual(4, map.items["界a ".len].x);
+}
 
 test "isVerticalDivider" {
     const testing = std.testing;
@@ -296,51 +550,18 @@ test "detectColumnWindow two dividers" {
     try testing.expectEqual(@as(size.CellCountInt, 9), mid_window.right);
 }
 
-test "isAtRightBoundary exact" {
+test "trailingScheme" {
     const testing = std.testing;
 
-    var cells: [10]page.Cell = undefined;
-    for (&cells) |*c| c.* = page.Cell.init('a');
-
-    const window: ColumnWindow = .{ .left = 0, .right = 9 };
-    // End at last column — at boundary
-    try testing.expect(isAtRightBoundary(&cells, 9, window));
-    // End at col 5 with content after — not at boundary
-    try testing.expect(!isAtRightBoundary(&cells, 5, window));
-}
-
-test "isAtRightBoundary trailing spaces not at boundary" {
-    const testing = std.testing;
-
-    // Content ends at col 5, cols 6-9 are spaces (tmux padding).
-    // This is NOT at the boundary — the content didn't fill the window.
-    var cells: [10]page.Cell = undefined;
-    for (&cells, 0..) |*c, i| {
-        if (i <= 5) {
-            c.* = page.Cell.init('a');
-        } else {
-            c.* = page.Cell.init(' ');
-        }
-    }
-
-    const window: ColumnWindow = .{ .left = 0, .right = 9 };
-    try testing.expect(!isAtRightBoundary(&cells, 5, window));
-}
-
-test "isAtRightBoundary trailing nulls not at boundary" {
-    const testing = std.testing;
-
-    // Content ends at col 5, cols 6-9 are null (empty cells).
-    // NOT at boundary.
-    var cells: [10]page.Cell = undefined;
-    for (&cells, 0..) |*c, i| {
-        if (i <= 5) {
-            c.* = page.Cell.init('a');
-        } else {
-            c.* = page.Cell.init(0);
-        }
-    }
-
-    const window: ColumnWindow = .{ .left = 0, .right = 9 };
-    try testing.expect(!isAtRightBoundary(&cells, 5, window));
+    try testing.expectEqualStrings("https://", trailingScheme("see https://").?);
+    try testing.expectEqualStrings("HTTP://", trailingScheme("(HTTP://").?);
+    try testing.expectEqualStrings("https:", trailingScheme("see https:").?);
+    // More text, part of another word, or not a URL scheme.
+    try testing.expect(trailingScheme("https://a") == null);
+    try testing.expect(trailingScheme("xhttps://") == null);
+    try testing.expect(trailingScheme("std://") == null);
+    try testing.expect(trailingScheme("mailto:") == null);
+    try testing.expect(trailingScheme("via ssh:") == null);
+    try testing.expect(trailingScheme("https:///") == null);
+    try testing.expect(trailingScheme("") == null);
 }

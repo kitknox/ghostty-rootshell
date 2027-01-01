@@ -8,12 +8,12 @@ const oni = @import("oniguruma");
 /// configurable and this will be a default.
 ///
 /// For scheme URLs, this regex is liberal in what it accepts after the scheme,
-/// with exceptions for URLs ending with . or ). Although such URLs are
+/// with exceptions for URLs ending with punctuation or ). Although such URLs are
 /// perfectly valid, it is common for text to contain URLs surrounded by
 /// parentheses (such as in Markdown links) or at the end of sentences.
 /// Therefore, this regex excludes them as follows:
 ///
-/// 1. Do not match regexes ending with .
+/// 1. Do not match regexes ending with any of , . : ; ! ?
 /// 2. Do not match regexes ending with ), except for ones which contain a (
 ///    without a subsequent )
 ///
@@ -50,7 +50,7 @@ pub const scheme_prefixes = [_][]const u8{
 };
 
 const ipv6_url_pattern =
-    \\(?:\[[:0-9a-fA-F]+\](?::[0-9]+)?)
+    \\(?:\[[:0-9a-fA-F]+\])
 ;
 
 const scheme_url_chars =
@@ -65,9 +65,9 @@ const optional_bracketed_word_suffix =
     \\(?:[\(\[]\w*[\)\]])?
 ;
 
-const no_trailing_punctuation =
-    \\(?<![,.])
-;
+/// Also used when deciding whether to restore punctuation across a row break.
+pub const trailing_punctuation = ",.:;!?";
+const no_trailing_punctuation = "(?<![" ++ trailing_punctuation ++ "])";
 
 // A path can't end in sentence punctuation, except for the dots of a
 // `.` or `..` path segment.
@@ -97,9 +97,12 @@ const any_path_space_segments =
 ;
 
 // Branch 1: URLs with explicit schemes (http, mailto, ftp, etc.).
+// Consume one ordinary character per repetition. Nested runs of the same
+// character class can backtrack exponentially when punctuation is trimmed.
+// A port after a bracketed IPv6 address uses the ordinary URL characters.
 const scheme_url_branch =
     "(?:" ++ url_schemes ++ ")" ++
-    "(?:" ++ ipv6_url_pattern ++ "|" ++ scheme_url_chars ++ "+" ++ optional_bracketed_word_suffix ++ ")+" ++
+    "(?:" ++ ipv6_url_pattern ++ "|" ++ scheme_url_chars ++ optional_bracketed_word_suffix ++ ")+" ++
     no_trailing_punctuation;
 
 const rooted_or_relative_path_prefix =
@@ -182,8 +185,28 @@ test "url regex" {
             .expect = "https://example.com",
         },
         .{
+            .input = "https://example.com/ok" ++ "?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;",
+            .expect = "https://example.com/ok",
+        },
+        .{
             .input = "Link trailing comma https://example.com, more text.",
             .expect = "https://example.com",
+        },
+        .{
+            .input = "Is it still at https://example.com:8080/? More text.",
+            .expect = "https://example.com:8080/",
+        },
+        .{
+            .input = "Look at https://example.com/a?b=c?! More text.",
+            .expect = "https://example.com/a?b=c",
+        },
+        .{
+            .input = "Two links, https://example.com/a; and more",
+            .expect = "https://example.com/a",
+        },
+        .{
+            .input = "From https://example.com/a: more text",
+            .expect = "https://example.com/a",
         },
         .{
             .input = "Link in double quotes \"https://example.com\" and more",

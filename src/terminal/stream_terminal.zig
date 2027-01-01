@@ -33,6 +33,13 @@ const log = std.log.scoped(.stream_terminal);
 /// a Terminal and updates the Terminal state.
 pub const Stream = stream.Stream(Handler);
 
+/// Continuations owed by a UTF-8 lead byte. Keep the lead for the first
+/// continuation only, to enforce the ranges in Unicode Table 3-7.
+const DcsUtf8 = struct {
+    pending: u2 = 0,
+    lead: u8 = 0,
+};
+
 /// ROOTSHELL-TMUX (id=streamterm-tmux-passthrough): unwrap state for an
 /// `ESC P tmux ; <payload> ESC \` passthrough DCS forwarded verbatim in a
 /// pane's %output. A program that detects $TMUX (e.g. yazi, kitten icat) wraps
@@ -40,7 +47,7 @@ pub const Stream = stream.Stream(Handler);
 /// ESC DOUBLED; tmux relays it unchanged to a -CC control client. We recognize
 /// the envelope, un-double the escapes, find the real (single) `ESC \`
 /// terminator, and hand the recovered inner bytes to the `dcs_passthrough`
-/// effect so the owner can replay them through the pane's own VT stream.
+/// effect so the owner can feed them to the pane's passthrough stream.
 /// Without this the inner sequence was silently dropped (blank images). All use
 /// is gated on build_options.tmux_control_mode; the handler field is `void` in
 /// a non-tmux build so that path stays byte-for-byte stock.
@@ -64,6 +71,9 @@ const TmuxPassthrough = struct {
         active,
     };
 
+    /// UTF-8 state of the bytes already delivered to the inner parser.
+    /// Survives envelope reset. A cancelled envelope never commits its bytes.
+    payload_utf8: DcsUtf8 = .{},
     phase: Phase = .inactive,
     /// Index into `confirm` while matching the prefix.
     match: usize = 0,
@@ -167,15 +177,13 @@ pub const Handler = struct {
     /// Without this the DCS swallows the rest of the stream — e.g. opencode's
     /// `ESC P tmux; ...` makes the pane eat its own `1049h` + entire UI, so the
     /// pane renders blank. `dcs_pending_esc` tracks a seen ESC awaiting `\`.
-    /// `0x9C` is only an ST outside a UTF-8 multi-byte sequence: it is a
-    /// common continuation byte (`Ü` = C3 9C), so `dcs_utf8_pending` counts
-    /// the continuation bytes still owed by the current lead byte.
     dcs_pending_esc: bool = false,
     dcs_ground_request: bool = false,
-    dcs_utf8_pending: u2 = 0,
-    /// Lead byte while its FIRST continuation byte is still owed (0 after),
-    /// so that byte can be range-checked per Unicode Table 3-7.
-    dcs_utf8_lead: u8 = 0,
+    dcs_utf8: DcsUtf8 = .{},
+
+    /// The pane returned to ground on CAN, SUB or C1 ST. The tmux viewer
+    /// clears this when the server catches up at its own string terminator.
+    tmux_dcs_open: bool = false,
 
     /// ROOTSHELL-TMUX (id=streamterm-tmux-passthrough): unwrap state for an
     /// `ESC P tmux; ...` passthrough DCS. `void` (and unused) in a non-tmux
@@ -425,10 +433,9 @@ pub const Handler = struct {
 
         /// ROOTSHELL-TMUX (id=streamterm-tmux-passthrough): called with the
         /// recovered (un-doubled) inner bytes of an `ESC P tmux; ...`
-        /// passthrough DCS. The handler has no Stream reference, so the owner
-        /// (the tmux viewer) replays these through the pane's own VT stream so
-        /// the wrapped Kitty graphics / OSC / query takes effect. The bytes are
-        /// valid only for the duration of the call, so the callee must copy.
+        /// passthrough DCS. The tmux viewer feeds them to a separate VT
+        /// stream on the same terminal. The payload is borrowed only for
+        /// the duration of the call.
         /// Null (the readonly default) drops the inner sequence, matching prior
         /// behavior for non-tmux vtStream users.
         dcs_passthrough: ?*const fn (*Handler, []const u8) void,
@@ -972,8 +979,7 @@ pub const Handler = struct {
             // dropped (see `dcsPutTmux` / `TmuxPassthrough`).
             .dcs_hook => {
                 self.dcs_pending_esc = false;
-                self.dcs_utf8_pending = 0;
-                self.dcs_utf8_lead = 0;
+                self.dcs_utf8 = .{};
                 if (comptime build_options.tmux_control_mode) {
                     self.tmux_passthrough.reset();
                     // `ESC P tmux; ...` arrives as DCS final 't' with no params
@@ -985,11 +991,18 @@ pub const Handler = struct {
                 }
                 try self.dcsHook(value);
             },
-            .dcs_put => if (!self.dcsPutTmux(value)) try self.dcsPut(value),
+            .dcs_put => {
+                const consumed = self.dcsPutTmux(value);
+                // The current DCS may still dispatch in tmux. Mark only
+                // subsequent queries as hidden inside its payload.
+                defer if (self.dcs_ground_request and (value == 0x18 or value == 0x1A or value == 0x9C)) {
+                    self.tmux_dcs_open = true;
+                };
+                if (!consumed) try self.dcsPut(value);
+            },
             .dcs_unhook => {
                 self.dcs_pending_esc = false;
-                self.dcs_utf8_pending = 0;
-                self.dcs_utf8_lead = 0;
+                self.dcs_utf8 = .{};
                 if (comptime build_options.tmux_control_mode) self.tmux_passthrough.reset();
                 try self.dcsUnhook();
             },
@@ -1055,28 +1068,28 @@ pub const Handler = struct {
     /// 0x9C is payload immediately; if the sequence is then left incomplete,
     /// that 0x9C is not retroactively an ST (the DCS ends at the next ST).
     fn dcsTrackUtf8(self: *Handler, byte: u8) bool {
-        if (self.dcs_utf8_pending > 0) {
-            const lo: u8, const hi: u8 = switch (self.dcs_utf8_lead) {
+        if (self.dcs_utf8.pending > 0) {
+            const lo: u8, const hi: u8 = switch (self.dcs_utf8.lead) {
                 0xE0 => .{ 0xA0, 0xBF },
                 0xED => .{ 0x80, 0x9F },
                 0xF0 => .{ 0x90, 0xBF },
                 0xF4 => .{ 0x80, 0x8F },
                 else => .{ 0x80, 0xBF },
             };
-            self.dcs_utf8_lead = 0;
+            self.dcs_utf8.lead = 0;
             if (byte >= lo and byte <= hi) {
-                self.dcs_utf8_pending -= 1;
+                self.dcs_utf8.pending -= 1;
                 return true;
             }
-            self.dcs_utf8_pending = 0;
+            self.dcs_utf8.pending = 0;
         }
-        self.dcs_utf8_pending = switch (byte) {
+        self.dcs_utf8.pending = switch (byte) {
             0xC2...0xDF => 1,
             0xE0...0xEF => 2,
             0xF0...0xF4 => 3,
             else => 0,
         };
-        self.dcs_utf8_lead = if (self.dcs_utf8_pending > 0) byte else 0;
+        self.dcs_utf8.lead = if (self.dcs_utf8.pending > 0) byte else 0;
         return false;
     }
 
@@ -1102,22 +1115,23 @@ pub const Handler = struct {
     /// handler must not see them. Every other byte is only *watched* (string
     /// terminator detection, envelope prefix matching) and still forwarded.
     fn dcsPutTmux(self: *Handler, byte: u8) bool {
-        const in_utf8 = self.dcsTrackUtf8(byte);
         if (comptime build_options.tmux_control_mode) {
             switch (self.tmux_passthrough.phase) {
                 .inactive => {},
                 .maybe, .confirming => {
                     // Confirm also runs dcsDetectSt as its fallback.
-                    self.tmuxPassthroughConfirm(byte, in_utf8);
-                    return false;
+                    self.tmuxPassthroughConfirm(byte, self.dcsTrackUtf8(byte));
+                    // Confirmation closes the ordinary handler. Don't forward
+                    // the final ';' of the prefix to it after that.
+                    return self.tmux_passthrough.phase == .active;
                 },
                 .active => {
-                    self.tmuxPassthroughPut(byte, in_utf8);
+                    self.tmuxPassthroughPut(byte);
                     return true;
                 },
             }
         }
-        self.dcsDetectSt(byte, in_utf8);
+        self.dcsDetectSt(byte, self.dcsTrackUtf8(byte));
         return false;
     }
 
@@ -1135,6 +1149,7 @@ pub const Handler = struct {
                 // ground request or pending ESC, but clear defensively so a
                 // stray bit can't tear down the envelope we're about to unwrap.
                 pt.phase = .active;
+                self.dcs_utf8 = pt.payload_utf8;
                 self.dcs_ground_request = false;
                 self.dcs_pending_esc = false;
                 // The DCS handler sees none of the envelope from here, not even
@@ -1153,46 +1168,30 @@ pub const Handler = struct {
     /// Un-double one inner byte of a confirmed tmux passthrough payload. tmux
     /// doubles every inner ESC, so `ESC ESC` -> one literal ESC and a lone
     /// `ESC \` is the real string terminator (NOT a doubled `ESC ESC \`).
-    fn tmuxPassthroughPut(self: *Handler, byte: u8, in_utf8: bool) void {
+    fn tmuxPassthroughPut(self: *Handler, byte: u8) void {
         const pt = &self.tmux_passthrough;
-        if (pt.overflowed) return; // bailed; swallow until the next reset
-        // ECMA-48 control-string controls, mirrored from `dcsDetectSt` so a
-        // passthrough that is aborted or terminated with an 8-bit ST (rather than
-        // the usual 7-bit `ESC \`) recovers instead of wedging the parser in
-        // dcs_passthrough — swallowing later pane output up to the byte cap. CAN
-        // (0x18) / SUB (0x1A) abort the string (discard the partial payload); the
-        // 8-bit ST (0x9C) terminates it like `ESC \`. None of these can be part
-        // of a doubled escape (only ESC is doubled). The payload may be any
-        // UTF-8 (a wrapped OSC 9 body, an OSC 0 title), where 0x9C is a
-        // continuation byte, so it is only an ST outside a multi-byte sequence.
-        // ROOTSHELL-TMUX (id=streamterm-tmux-passthrough)
-        switch (byte) {
-            0x18, 0x1A => {
-                self.dcs_ground_request = true;
-                pt.reset();
-                return;
-            },
-            0x9C => if (!in_utf8) return self.tmuxPassthroughFinish(),
-            else => {},
-        }
-        if (pt.pending_esc) {
-            pt.pending_esc = false;
-            switch (byte) {
-                0x1B => self.tmuxPassthroughEmit(0x1B), // doubled ESC -> literal
-                0x5C => return self.tmuxPassthroughFinish(), // lone ESC \ = real ST
-                else => {
-                    // Malformed: an undoubled lone ESC mid-payload. Keep both
-                    // bytes rather than silently lose data.
-                    self.tmuxPassthroughEmit(0x1B);
-                    self.tmuxPassthroughEmit(byte);
-                },
-            }
+        if (pt.overflowed) return;
+        if (byte == 0x18 or byte == 0x1A) { // CAN / SUB
+            self.dcs_ground_request = true;
+            pt.reset();
             return;
         }
-        if (byte == 0x1B) {
+
+        // Only payload bytes advance UTF-8 state. In particular, neither
+        // byte of ESC \ may consume a continuation owed by the next envelope.
+        if (pt.pending_esc) {
+            pt.pending_esc = false;
+            if (byte == '\\') return self.tmuxPassthroughFinish();
+            self.dcs_utf8 = .{};
+            // Preserve a malformed undoubled ESC before ordinary data.
+            if (byte != 0x1B and byte != 0x9C) self.tmuxPassthroughEmit(0x1B);
+        } else if (byte == 0x1B) {
             pt.pending_esc = true;
             return;
         }
+
+        const in_utf8 = self.dcsTrackUtf8(byte);
+        if (byte == 0x9C and !in_utf8) return self.tmuxPassthroughFinish();
         self.tmuxPassthroughEmit(byte);
     }
 
@@ -1217,14 +1216,15 @@ pub const Handler = struct {
         };
     }
 
-    /// The real `ESC \` terminator was found: hand the recovered inner bytes to
-    /// the `dcs_passthrough` effect (the owner replays them through the pane
-    /// stream) and return the parser to ground.
+    /// Hand the recovered bytes to the owner at ST and return to ground.
     fn tmuxPassthroughFinish(self: *Handler) void {
         const pt = &self.tmux_passthrough;
         self.dcs_ground_request = true;
         if (!pt.overflowed and pt.recovered.items.len > 0) {
-            if (self.effects.dcs_passthrough) |func| func(self, pt.recovered.items);
+            if (self.effects.dcs_passthrough) |func| {
+                pt.payload_utf8 = self.dcs_utf8;
+                func(self, pt.recovered.items);
+            }
         }
         pt.reset();
     }
@@ -7997,7 +7997,7 @@ test "tmux passthrough: wrapped OSC 9 with UTF-8 body containing 0x9C" {
     try testing.expectEqual(@as(usize, 0), S.count);
     try testing.expectEqualStrings("\x1b]9;" ++ body ++ "\x07", S.replayed.items);
 
-    // Replay at the clean boundary, as `replayPanePassthrough` does.
+    // The test handler buffered the payload, so replay it now.
     s.nextSlice(S.replayed.items);
     try testing.expectEqual(@as(usize, 1), S.count);
     try testing.expectEqualStrings(body, S.last_body);

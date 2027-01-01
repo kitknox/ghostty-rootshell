@@ -836,10 +836,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 font_styles.set(.bold_italic, config.@"font-style-bold-italic" != .false);
 
                 // Our link configs
-                const links = try link.Set.fromConfig(
+                var links = try link.Set.fromConfig(
                     alloc,
                     config.link.links.items,
                 );
+                links.link_osc8 = config.@"link-osc8";
 
                 return .{
                     .background_opacity = @max(0, @min(1, config.@"background-opacity")),
@@ -2306,6 +2307,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Get our OSC8 links we're hovering if we have a mouse.
                 // This requires terminal state because of URLs.
                 const links: terminal.RenderState.CellSet = osc8: {
+                    if (!self.config.links.link_osc8) break :osc8 .empty;
                     // If our mouse isn't hovering, we have no links.
                     const vp = state.mouse.point orelse break :osc8 .empty;
 

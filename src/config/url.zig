@@ -50,7 +50,7 @@ pub const scheme_prefixes = [_][]const u8{
 };
 
 const ipv6_url_pattern =
-    \\(?:\[[:0-9a-fA-F]+\](?::[0-9]+)?)
+    \\(?:\[[:0-9a-fA-F]+\])
 ;
 
 const scheme_url_chars =
@@ -65,9 +65,9 @@ const optional_bracketed_word_suffix =
     \\(?:[\(\[]\w*[\)\]])?
 ;
 
-const no_trailing_punctuation =
-    \\(?<![,.:;!?])
-;
+/// Also used when deciding whether to restore punctuation across a row break.
+pub const trailing_punctuation = ",.:;!?";
+const no_trailing_punctuation = "(?<![" ++ trailing_punctuation ++ "])";
 
 // A path can't end in sentence punctuation, except for the dots of a
 // `.` or `..` path segment.
@@ -97,9 +97,12 @@ const any_path_space_segments =
 ;
 
 // Branch 1: URLs with explicit schemes (http, mailto, ftp, etc.).
+// Consume one ordinary character per repetition. Nested runs of the same
+// character class can backtrack exponentially when punctuation is trimmed.
+// A port after a bracketed IPv6 address uses the ordinary URL characters.
 const scheme_url_branch =
     "(?:" ++ url_schemes ++ ")" ++
-    "(?:" ++ ipv6_url_pattern ++ "|" ++ scheme_url_chars ++ "+" ++ optional_bracketed_word_suffix ++ ")+" ++
+    "(?:" ++ ipv6_url_pattern ++ "|" ++ scheme_url_chars ++ optional_bracketed_word_suffix ++ ")+" ++
     no_trailing_punctuation;
 
 const rooted_or_relative_path_prefix =
@@ -180,6 +183,10 @@ test "url regex" {
         .{
             .input = "Link period https://example.com. More text.",
             .expect = "https://example.com",
+        },
+        .{
+            .input = "https://example.com/ok" ++ "?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;",
+            .expect = "https://example.com/ok",
         },
         .{
             .input = "Link trailing comma https://example.com, more text.",

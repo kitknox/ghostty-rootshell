@@ -5542,10 +5542,12 @@ fn linkAtPos(
 }
 
 fn configuredLinkAtPin(self: *Surface, mouse_pin: terminal.Pin, mouse_mods: input.Mods) !?Link {
+    var pin = mouse_pin;
+    pin.x = terminal.link_extend.glyphColumn(pin.cells(.all), pin.x);
     // Either fragment can match on its own (a URL on the first row,
     // a path on the next). Prefer the full target under the pointer.
-    return try self.linkAtPinExtended(mouse_pin, mouse_mods) orelse
-        try self.linkAtPin(mouse_pin, mouse_mods);
+    return try self.linkAtPinExtended(pin, mouse_mods) orelse
+        try self.linkAtPin(pin, mouse_mods);
 }
 
 test "click either row of a padded URL in a tmux TUI" {
@@ -5570,6 +5572,7 @@ test "click either row of a padded URL in a tmux TUI" {
     }};
     defer links[0].regex.deinit();
     surface.config.links = &links;
+    surface.config.link_osc8 = true;
     var stream = t.vtStream();
     defer stream.deinit();
     const part = "abcdefghijklmnopqrstuvwxyz0123456789/";
@@ -5633,6 +5636,7 @@ test "a URL that ends at the edge of the primary screen doesn't continue" {
     }};
     defer links[0].regex.deinit();
     surface.config.links = &links;
+    surface.config.link_osc8 = true;
     var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
     defer set.deinit(alloc);
 
@@ -5783,6 +5787,7 @@ test "click any row of a word-wrapped URL in a TUI" {
         surface.alloc = alloc;
         surface.io.backend = .{ .pipe = undefined };
         surface.config.links = &links;
+        surface.config.link_osc8 = true;
         const t = &surface.io.terminal;
         t.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = case.cols, .rows = 6 });
         defer t.deinit(alloc);
@@ -5851,6 +5856,299 @@ test "click any row of a word-wrapped URL in a TUI" {
     try testing.expectEqual(@as(usize, 0), failures);
 }
 
+test "wrapped URL boundaries agree for click and hover" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.io.backend = .{ .pipe = undefined };
+    const rule: input.Link = .{
+        .regex = @import("config/url.zig").regex,
+        .action = .open,
+        .highlight = .hover,
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try rule.oniRegex(),
+        .action = rule.action,
+        .highlight = rule.highlight,
+    }};
+    defer links[0].regex.deinit();
+    surface.config.links = &links;
+    surface.config.link_osc8 = true;
+    var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
+    defer set.deinit(alloc);
+
+    const cyan = "\x1b[36m";
+    const white = "\x1b[37m";
+    const osc8 = "\x1b]8;;https://other.io\x1b\\label\x1b]8;;\x1b\\";
+    const edge = "https://example.com/abcde";
+    const Case = struct {
+        output: []const u8,
+        first: []const u8,
+        middle: []const u8 = "",
+        last: []const u8 = "",
+        cols: u16 = 25,
+        link_osc8: bool = true,
+        last_x: u16 = 2,
+        x: u16 = 2,
+        y: u32 = 0,
+    };
+    const cases = [_]Case{
+        // No CRLF here. The OSC 8 label ends exactly at the soft wrap.
+        .{
+            .output = "                    " ++ osc8 ++ "https://example.com",
+            .first = "https://example.com",
+            .x = 0,
+            .y = 1,
+        },
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "curl https://example.\r\ncom/path -o out",
+            .cols = 21,
+            .first = "https://example.",
+            .last = "com/path",
+            .x = 5,
+            .last_x = 0,
+        },
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "curl https://example.\r\ncom/ -o out",
+            .cols = 21,
+            .first = "https://example.",
+            .last = "com/",
+            .x = 5,
+            .last_x = 0,
+        },
+        // A slash on the next line doesn't turn a period after a path
+        // into a hostname separator.
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "https://example.com/docs.\r\nNext/previous buttons",
+            .first = "https://example.com/docs",
+            .x = 0,
+        },
+        .{
+            .output = "  " ++ cyan ++ "https://example.com/\r\n  界面",
+            .first = "https://example.com/",
+            .last = "界面",
+        },
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "  https://example.com   ok",
+            .cols = 22,
+            .first = "https://example.com",
+        },
+        .{
+            .output = cyan ++ "  https://example.com/very/long/\r\n  path/here and then more",
+            .cols = 35,
+            .first = "https://example.com/very/long/",
+            .last = "path/here",
+        },
+        // The same text at a wider margin would have fit on one line.
+        .{
+            .output = cyan ++ "  https://example.com/very/long/\r\n  path/here and then more",
+            .cols = 60,
+            .first = "https://example.com/very/long/",
+        },
+        .{
+            .output = "\x1b[?1049h/tmp/My Files",
+            .cols = 8,
+            .first = "/tmp/My ",
+            .last = "Files",
+            .x = 0,
+            .last_x = 0,
+        },
+        .{
+            .output = "\x1b[?1049h/tmp/ab界Files",
+            .cols = 9,
+            .first = "/tmp/ab界",
+            .last = "Files",
+            .x = 0,
+            .last_x = 0,
+        },
+        // A full-width TUI can use a single color for the entire line.
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "https://example.com\r\n/path more text",
+            .cols = 19,
+            .first = "https://example.com",
+            .last = "/path",
+            .x = 0,
+            .last_x = 0,
+        },
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "See https://example.com/a\r\nbcd more",
+            .first = "https://example.com/a",
+            .last = "bcd",
+            .x = 4,
+            .last_x = 0,
+        },
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "curl https://example.com/search?\r\nq=1 -o out",
+            .cols = 32,
+            .first = "https://example.com/search?",
+            .last = "q=1",
+            .x = 5,
+            .last_x = 0,
+        },
+        .{
+            .output = "\x1b[?1049h" ++ cyan ++ "curl https://example.com:\r\n8080/path -o out",
+            .first = "https://example.com:",
+            .last = "8080/path",
+            .x = 5,
+            .last_x = 0,
+        },
+        // Metadata on visible text must be ignored when OSC 8 is disabled.
+        .{
+            .output = "  " ++ cyan ++ "\x1b]8;;https://other.io\x1b\\https://example.com/a\r\n  chapter\x1b]8;;\x1b\\",
+            .link_osc8 = false,
+            .first = "https://example.com/a",
+            .last = "chapter",
+        },
+        .{
+            .output = "  " ++ cyan ++ "https://example.com/a\r\n  chapter" ++ osc8,
+            .first = "https://example.com/a",
+            .last = "chapter",
+        },
+        .{
+            .output = "\x1b[?1049hhttps://example.com/" ++ osc8 ++ "\r\nmore",
+            .first = "https://example.com/",
+            .x = 0,
+        },
+        // An earlier split scheme wins over a nested URL on the next row.
+        .{
+            .output = "\x1b[?1049hSee this url https:\r\n//a?next=https://b/\r\nabc",
+            .cols = 19,
+            .first = "https:",
+            .middle = "//a?next=https://b/",
+            .last = "abc",
+            .x = 13,
+            .last_x = 0,
+        },
+        .{
+            .output = "  /path\x1b[Cmore",
+            .first = "/path more",
+        },
+        // The final space is a real separator, even though row.wrap is set.
+        .{
+            .output = cyan ++ "https://example.com/foo/ bar",
+            .first = "https://example.com/foo/",
+            .x = 0,
+        },
+        .{
+            .output = "\x1b[?1049hhttps://example.com/docs.\r\nNext sentence",
+            .first = "https://example.com/docs",
+            .x = 0,
+        },
+        .{
+            .output = cyan ++ "See https://example.com/\r\nNext sentence",
+            .first = "https://example.com/",
+            .x = 4,
+        },
+        .{
+            .output = cyan ++ "https://example.com/docs.\r\nNext sentence",
+            .first = "https://example.com/docs",
+            .x = 0,
+        },
+        .{
+            .output = "  https://example.com/ok?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;?!.,:;",
+            .cols = 80,
+            .first = "https://example.com/ok",
+        },
+        // The sentence punctuation and the following word share a style.
+        .{
+            .output = "  " ++ cyan ++ "https://example.com" ++ white ++ ".\r\n  Next sentence",
+            .first = "https://example.com",
+        },
+        .{
+            .output = "  " ++ cyan ++ "https://example.com" ++ white ++ "?!\r\n  Next sentence",
+            .first = "https://example.com",
+        },
+        // Cursor movement leaves empty cells instead of printing spaces.
+        .{
+            .output = "  " ++ cyan ++ "https://example.com/\r\n  chapter\x1b[4Cnext",
+            .first = "https://example.com/",
+            .last = "chapter",
+        },
+        // An OSC 8 label is independent even at a full-width pane edge.
+        .{
+            .output = "\x1b[?1049h" ++ edge ++ "\r\n" ++ osc8,
+            .first = edge,
+            .x = 0,
+        },
+        .{
+            .output = "  " ++ cyan ++ "https://example.com/\r\n  chapter" ++ osc8,
+            .first = "https://example.com/",
+            .last = "chapter",
+        },
+        // "abc" fits on the first row. The label must not count toward
+        // the size of the next chunk even when it has the same style.
+        .{
+            .output = cyan ++ "https://example.com/\r\nabc" ++ osc8,
+            .first = "https://example.com/",
+            .x = 0,
+        },
+        // The path regex can also match "/path more text" on its own.
+        .{
+            .output = "  " ++ cyan ++ "https://example.com/a\r\n  /path" ++ white ++ " more text",
+            .first = "https://example.com/a",
+            .last = "/path",
+        },
+        // A split scheme is found after the standalone path in the renderer.
+        .{
+            .output = "  See here now: " ++ cyan ++ "https:/\r\n  /example/path" ++ white ++ " more text",
+            .first = "https:/",
+            .last = "/example/path",
+            .x = 16,
+        },
+    };
+
+    for (cases) |case| {
+        surface.config.link_osc8 = case.link_osc8;
+        set.link_osc8 = case.link_osc8;
+        const t = &surface.io.terminal;
+        t.* = try terminal.Terminal.init(testing.io, alloc, .{ .cols = case.cols, .rows = 4 });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(case.output);
+        var state: terminal.RenderState = .empty;
+        defer state.deinit(alloc);
+        try state.update(alloc, t);
+        const screen = t.screens.active;
+        const parts = [_][]const u8{ case.first, case.middle, case.last };
+        const expected = try std.mem.concat(alloc, u8, &parts);
+        defer alloc.free(expected);
+        var expected_cells: terminal.RenderState.CellSet = .empty;
+        defer expected_cells.deinit(alloc);
+        var y = case.y;
+        for (parts, 0..) |run, idx| {
+            if (run.len == 0) continue;
+            defer y += 1;
+            const left = if (idx == 0) case.x else case.last_x;
+            var x = left;
+            var chars = (try std.unicode.Utf8View.init(run)).iterator();
+            while (chars.nextCodepoint()) |cp| {
+                for (0..unicode.codepointWidth(cp)) |_| {
+                    try expected_cells.put(alloc, .{ .x = x, .y = y }, {});
+                    x += 1;
+                }
+            }
+        }
+        for (expected_cells.keys()) |pt| {
+            const pin = screen.pages.pin(.{ .active = pt }).?;
+            const link = (try surface.configuredLinkAtPin(pin, .{})) orelse return error.MissingLink;
+            const target = link.url orelse try screen.selectionString(alloc, .{ .sel = link.selection, .trim = false });
+            defer alloc.free(target);
+            try testing.expectEqualStrings(expected, target);
+            for ([_]input.Link.Highlight{ .hover, .always, .{ .always_mods = .{} }, .{ .hover_mods = .{} } }) |highlight| {
+                set.links[0].highlight = highlight;
+                var result: terminal.RenderState.CellSet = .empty;
+                defer result.deinit(alloc);
+                try set.renderCellMap(alloc, &result, &state, pt, .{});
+                try testing.expectEqual(expected_cells.count(), result.count());
+                for (expected_cells.keys()) |cell| try testing.expect(result.contains(cell));
+            }
+        }
+    }
+}
+
 test "click a word-wrapped URL after the terminal shrinks" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -5873,6 +6171,7 @@ test "click a word-wrapped URL after the terminal shrinks" {
     }};
     defer links[0].regex.deinit();
     surface.config.links = &links;
+    surface.config.link_osc8 = true;
     var set = try @import("renderer/link.zig").Set.fromConfig(alloc, &.{rule});
     defer set.deinit(alloc);
 
@@ -5889,15 +6188,20 @@ test "click a word-wrapped URL after the terminal shrinks" {
     }
     const first = "https://example.com/abcdefghijklmnop/";
     const last = "qrstuvwxyz0123456789/end";
-    stream.nextSlice("\x1b[1;1H  \x1b[4;36m" ++ first ++ "\x1b[0m");
+    const intro = "See the docs here:";
+    const suffix = " for more.";
+    stream.nextSlice("\x1b[1;1H" ++ intro);
+    stream.nextSlice(blank[0 .. 50 - intro.len]);
+    stream.nextSlice("\x1b[2;1H  \x1b[4;36m" ++ first ++ "\x1b[0m");
     stream.nextSlice(blank[0 .. 50 - 2 - first.len]);
-    stream.nextSlice("\x1b[2;1H  \x1b[4;36m" ++ last ++ "\x1b[0m");
-    stream.nextSlice(blank[0 .. 50 - 2 - last.len]);
+    stream.nextSlice("\x1b[3;1H  \x1b[4;36m" ++ last ++ "\x1b[0m" ++ suffix);
+    stream.nextSlice(blank[0 .. 50 - 2 - last.len - suffix.len]);
 
     var state: terminal.RenderState = .empty;
     defer state.deinit(alloc);
     try state.update(alloc, t);
-    for (0..2) |y| {
+    try testing.expect(t.screens.active.pages.pin(.{ .active = .{ .x = 0, .y = 0 } }).?.rowAndCell().row.wrap);
+    for (1..3) |y| {
         const pin = t.screens.active.pages.pin(.{ .active = .{ .x = 5, .y = @intCast(y) } }).?;
         try testing.expect(pin.rowAndCell().row.wrap);
         const link = (try surface.configuredLinkAtPin(pin, .{})) orelse return error.MissingLink;
@@ -5932,6 +6236,7 @@ test "click either row of a wrapped URL" {
     }};
     defer links[0].regex.deinit();
     surface.config.links = &links;
+    surface.config.link_osc8 = true;
 
     // A multiplexer can position the cursor explicitly instead of soft wrapping.
     var stream = t.vtStream();
@@ -5974,11 +6279,14 @@ fn linkAtPin(
     if (self.config.links.len == 0) return null;
 
     const screen: *terminal.Screen = self.uiTerminalLocked().screens.active;
+    const exclude_osc8 = self.config.link_osc8 and mouse_mods != null;
+    if (exclude_osc8 and mouse_pin.rowAndCell().cell.hyperlink) return null;
     const line = screen.selectLine(.{
         .pin = mouse_pin,
         .whitespace = null,
         // Respect semantic prompt boundaries so link/path matching doesn't
         // merge shell prompt content with the text beside it.
+        .hyperlink_boundary = exclude_osc8,
         .semantic_prompt_boundary = true,
     }) orelse return null;
 
@@ -6012,11 +6320,11 @@ fn linkAtPin(
 }
 
 /// Returns true if text in the column window soft-wraps to or from this row.
-fn inSoftWrap(pin: terminal.Pin, window: terminal.link_extend.ColumnWindow) bool {
+fn inSoftWrap(screen: terminal.ScreenSet.Key, pin: terminal.Pin, window: terminal.link_extend.ColumnWindow) bool {
     const softWraps = terminal.link_extend.softWraps;
-    if (softWraps(pin.rowAndCell().row.*, pin.cells(.all), window)) return true;
+    if (softWraps(screen, pin.rowAndCell().row.*, pin.cells(.all), window)) return true;
     const above = pin.up(1) orelse return false;
-    return softWraps(above.rowAndCell().row.*, above.cells(.all), window);
+    return softWraps(screen, above.rowAndCell().row.*, above.cells(.all), window);
 }
 
 /// Attempts to detect a link that spans multiple non-soft-wrapped rows
@@ -6045,7 +6353,9 @@ fn linkAtPinExtended(
     const window = link_ext.detectColumnWindow(all_cells, mouse_pin.x, cols);
 
     // Don't extend for soft-wrapped rows (standard path handles them).
-    if (inSoftWrap(mouse_pin, window)) return null;
+    const screen_key = self.uiTerminalLocked().screens.active_key;
+    const link_osc8 = self.config.link_osc8;
+    if (inSoftWrap(screen_key, mouse_pin, window)) return null;
 
     // Don't try extension if mouse is on a divider.
     if (link_ext.isVerticalDivider(all_cells[mouse_pin.x].codepoint())) return null;
@@ -6055,8 +6365,7 @@ fn linkAtPinExtended(
     var row_count: usize = 0;
     var mouse_row_idx: usize = 0;
 
-    const screen_key = self.uiTerminalLocked().screens.active_key;
-    const current = link_ext.UrlRow.init(all_cells, window, mouse_pin);
+    const current = link_ext.UrlRow.init(all_cells, window, mouse_pin, link_osc8);
     var bounds: [row_pins_buf.len]link_ext.ColumnWindow = @splat(window);
     var previous = current;
     var mouse_left = window.left;
@@ -6064,12 +6373,12 @@ fn linkAtPinExtended(
     _ = up.next();
     while (row_count < link_ext.max_extend_rows) {
         const p = up.next() orelse break;
-        if (inSoftWrap(p, window)) break;
+        if (inSoftWrap(screen_key, p, window)) break;
         const cells = p.cells(.all);
         const w = link_ext.detectColumnWindow(cells, window.left, cols);
         if (!std.meta.eql(w, window)) break;
-        const candidate = link_ext.UrlRow.init(cells, w, p);
-        const join = candidate.join(previous, screen_key) orelse break;
+        const candidate = link_ext.UrlRow.init(cells, w, p, link_osc8);
+        const join = candidate.join(previous, screen_key, p.rowAndCell().row.wrap) orelse break;
         // Collected bottom to top, with the mouse row's own bounds at the end.
         if (row_count == 0) mouse_left = join.left else bounds[row_count - 1].left = join.left;
         row_pins_buf[row_count] = p;
@@ -6089,12 +6398,13 @@ fn linkAtPinExtended(
     _ = down.next();
     while (row_count <= mouse_row_idx + link_ext.max_extend_rows) {
         const p = down.next() orelse break;
-        if (inSoftWrap(p, window)) break;
+        if (inSoftWrap(screen_key, p, window)) break;
         const cells = p.cells(.all);
         const w = link_ext.detectColumnWindow(cells, window.left, cols);
         if (!std.meta.eql(w, window)) break;
-        const candidate = link_ext.UrlRow.init(cells, w, p);
-        const join = previous.join(candidate, screen_key) orelse break;
+        const candidate = link_ext.UrlRow.init(cells, w, p, link_osc8);
+        const wrap = row_pins_buf[row_count - 1].rowAndCell().row.wrap;
+        const join = previous.join(candidate, screen_key, wrap) orelse break;
         bounds[row_count - 1].right = join.right;
         row_pins_buf[row_count] = p;
         bounds[row_count].left = join.left;
@@ -6124,8 +6434,7 @@ fn linkAtPinExtended(
         var x: usize = bounds[idx].left;
         while (x < end_col) : (x += 1) {
             const cell = &r_cells[x];
-            const cp = cell.codepoint();
-            if (cp == 0) continue;
+            const cp = link_ext.urlCodepoint(cell.*, link_osc8) orelse continue;
 
             // Record byte offset of the exact mouse cell.
             if (idx == mouse_row_idx and x == mouse_pin.x) {
@@ -6136,7 +6445,7 @@ fn linkAtPinExtended(
             try text_buf.writer.print("{u}", .{cp});
 
             // Include grapheme cluster codepoints if present.
-            if (cell.hasGrapheme()) {
+            if (cp != 0 and cell.hasGrapheme()) {
                 var grapheme_pin = rp;
                 grapheme_pin.x = @intCast(x);
                 if (grapheme_pin.grapheme(cell)) |graphemes| {
@@ -6190,10 +6499,7 @@ fn linkAtPinExtended(
                 var m_end_anchor: usize = undefined;
                 var bare_scheme = false;
                 const found = if (search_offset < anchor_text.len)
-                    cfg_link.regex.search(anchor_text[search_offset..], .{}) catch |err| switch (err) {
-                        error.Mismatch => null,
-                        else => return err,
-                    }
+                    try terminal.StringMap.search(cfg_link.regex, anchor_text[search_offset..])
                 else
                     null;
                 if (found) |match| {
@@ -6212,7 +6518,7 @@ fn linkAtPinExtended(
 
                 // The match must reach the end of the row. The regex drops
                 // trailing punctuation, which may be inside the full URL.
-                if (std.mem.indexOfScalar(u8, text[m_end_anchor..anchor_end], ' ') != null) continue;
+                if (std.mem.indexOfAny(u8, text[m_end_anchor..anchor_end], " \x00") != null) continue;
 
                 // Only extend scheme-based URLs (https://, ftp://, etc.),
                 // NOT file path matches. The path branches of the URL regex
@@ -6221,13 +6527,7 @@ fn linkAtPinExtended(
                 if (!bare_scheme and !link_ext.hasUrlScheme(text[m_start..m_end_anchor])) continue;
 
                 // Extend: re-run the regex on the full text from this match start.
-                var full_region = cfg_link.regex.search(
-                    text[m_start..],
-                    .{},
-                ) catch |err| switch (err) {
-                    error.Mismatch => continue,
-                    else => return err,
-                };
+                var full_region = try terminal.StringMap.search(cfg_link.regex, text[m_start..]) orelse continue;
                 defer full_region.deinit();
 
                 // Must start at position 0 (same match).

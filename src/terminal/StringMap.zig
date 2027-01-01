@@ -43,6 +43,30 @@ fn searchIteratorOni(
     return .{ .map = self, .regex = regex };
 }
 
+/// Apply the same work budget to line, viewport and extended link searches.
+/// An exhausted budget is a miss so callers can still try other candidates.
+pub fn search(regex: oni.Regex, text: []const u8) !?oni.Region {
+    var params = try oni.MatchParam.init();
+    defer params.deinit();
+    try params.setRetryLimitInSearch(oni_search_retry_limit);
+    var re = regex;
+    var region = re.searchWithParam(text, .{}, &params) catch |err| switch (err) {
+        error.Mismatch,
+        error.RetryLimitInMatchOver,
+        error.RetryLimitInSearchOver,
+        error.MatchStackLimitOver,
+        error.SubexpCallLimitInSearchOver,
+        => return null,
+        else => return err,
+    };
+    // A zero-width match has no cells and cannot advance the iterator.
+    if (region.starts()[0] == region.ends()[0]) {
+        region.deinit();
+        return null;
+    }
+    return region;
+}
+
 /// Iterates over the regular expression matches of the string.
 pub const SearchIterator = struct {
     map: StringMap,
@@ -54,31 +78,9 @@ pub const SearchIterator = struct {
     pub fn next(self: *SearchIterator) !?Match {
         if (self.offset >= self.map.string.len) return null;
 
-        // Use per-search match params so we can bound regex retry steps
-        // (Oniguruma's internal backtracking work counter).
-        var match_param = try oni.MatchParam.init();
-        defer match_param.deinit();
-        try match_param.setRetryLimitInSearch(oni_search_retry_limit);
-
-        var region = self.regex.searchWithParam(
-            self.map.string[self.offset..],
-            .{},
-            &match_param,
-        ) catch |err| switch (err) {
-            // Retry/stack-limit errors mean we hit our work budget and
-            // aborted matching.
-            // For iterator callers this is equivalent to "no further matches".
-            error.Mismatch,
-            error.RetryLimitInMatchOver,
-            error.RetryLimitInSearchOver,
-            error.MatchStackLimitOver,
-            error.SubexpCallLimitInSearchOver,
-            => {
-                self.offset = self.map.string.len;
-                return null;
-            },
-
-            else => return err,
+        var region = try search(self.regex, self.map.string[self.offset..]) orelse {
+            self.offset = self.map.string.len;
+            return null;
         };
         errdefer region.deinit();
 
@@ -115,6 +117,17 @@ pub const Match = struct {
         return .init(start_pt, end_pt, false);
     }
 };
+
+test "StringMap search treats exhausted retry budgets as a miss" {
+    if (comptime !build_options.oniguruma) return error.SkipZigTest;
+    try oni.testing.ensureInit();
+    var re = try oni.Regex.init("(?:a+)+(?<!a)|ok", .{}, oni.Encoding.utf8, oni.Syntax.default, null);
+    defer re.deinit();
+    try std.testing.expect(try search(re, "aaaaaaaaaaaaaaaaaaaaaaaa") == null);
+    var match = (try search(re, "ok")).?;
+    defer match.deinit();
+    try std.testing.expectEqual(2, match.ends()[0]);
+}
 
 test "StringMap searchIterator" {
     if (comptime !build_options.oniguruma) return error.SkipZigTest;

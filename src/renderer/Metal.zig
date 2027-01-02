@@ -275,6 +275,12 @@ pub fn drawFrameEnd(self: *Metal) void {
     self.autorelease_pool = null;
 }
 
+pub fn supportsCursorFetch(self: *const Metal) bool {
+    // Simulator devices can advertise Apple1 but reject framebuffer reads.
+    if (comptime builtin.target.abi == .simulator) return false;
+    return self.device.device.msgSend(bool, objc.sel("supportsFamily:"), .{mtl.MTLGPUFamily.apple1});
+}
+
 pub fn initShaders(
     self: *const Metal,
     alloc: Allocator,

@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const glslang = @import("glslang");
 const spvcross = @import("spirv_cross");
+const local = @import("cursor_local.zig");
 const configpkg = @import("../config.zig");
 const compat_file = @import("../lib/compat/file.zig");
 const global = @import("../global.zig");
@@ -26,6 +27,8 @@ pub const ShaderMetadata = struct {
     /// True if shader uses iTime for continuous full-screen effects (not just cursor).
     is_continuous: bool,
     cursor_effect: CursorEffect = .none,
+    /// Set only when the shader was compiled to fetch the current attachment.
+    cursor_local: ?local.Kind = null,
 };
 
 /// A loaded shader with its compiled source and metadata.
@@ -181,6 +184,7 @@ pub fn loadFromFilesWithMetadata(
     alloc_gpa: Allocator,
     paths: configpkg.RepeatablePath,
     target: Target,
+    allow_fetch: bool,
 ) ![]const LoadedShader {
     var list: std.ArrayList(LoadedShader) = .empty;
     defer list.deinit(alloc_gpa);
@@ -192,7 +196,7 @@ pub fn loadFromFilesWithMetadata(
             .required => |path| .{ path, false },
         };
 
-        const loaded = loadFromFileWithMetadata(alloc_gpa, path, target) catch |err| {
+        const loaded = loadFromFileWithMetadata(alloc_gpa, path, target, allow_fetch and paths.value.items.len == 1) catch |err| {
             if (err == error.FileNotFound and optional) {
                 continue;
             }
@@ -215,6 +219,7 @@ pub fn loadFromFileWithMetadata(
     alloc_gpa: Allocator,
     path: []const u8,
     target: Target,
+    allow_fetch: bool,
 ) !LoadedShader {
     var arena = ArenaAllocator.init(alloc_gpa);
     defer arena.deinit();
@@ -235,12 +240,16 @@ pub fn loadFromFileWithMetadata(
     };
 
     // Analyze shader source BEFORE conversion to extract metadata
-    const metadata = analyzeShader(src);
+    var metadata = analyzeShader(src);
+    if (allow_fetch and target == .msl and metadata.cursor_effect != .none) {
+        metadata.cursor_local = local.Kind.parse(src);
+    }
+    const fetch = metadata.cursor_local != null;
 
     // Convert to full GLSL
     const glsl: [:0]const u8 = glsl: {
         var stream: std.Io.Writer.Allocating = .init(alloc);
-        try glslFromShader(&stream.writer, src);
+        try writeShader(&stream.writer, src, fetch);
         try stream.writer.writeByte(0);
         break :glsl stream.written()[0 .. stream.written().len - 1 :0];
     };
@@ -272,7 +281,7 @@ pub fn loadFromFileWithMetadata(
     // Convert to target format
     const compiled = switch (target) {
         .glsl => try glslFromSpv(alloc_gpa, spirv),
-        .msl => try mslFromSpv(alloc_gpa, spirv),
+        .msl => if (fetch) try compileMsl(alloc_gpa, spirv, true) else try mslFromSpv(alloc_gpa, spirv),
     };
 
     return .{
@@ -384,9 +393,18 @@ pub fn loadFromFile(
 /// will convert the ShaderToy shader into a valid GLSL shader that can be
 /// compiled and linked.
 pub fn glslFromShader(writer: *std.Io.Writer, src: []const u8) !void {
+    try writeShader(writer, src, false);
+}
+
+fn writeShader(writer: *std.Io.Writer, src: []const u8, fetch: bool) !void {
     const prefix = @embedFile("shaders/shadertoy_prefix.glsl");
     try writer.writeAll(prefix);
     try writer.writeAll("\n\n");
+    if (fetch) try writer.writeAll(
+        \\layout(input_attachment_index=0, binding=2) uniform subpassInput cursorInput;
+        \\#define ROOTSHELL_CURSOR_PIXEL subpassLoad(cursorInput)
+        \\
+    );
     try writer.writeAll(src);
 }
 
@@ -478,9 +496,19 @@ pub const SpirvLog = struct {
 
 /// Convert SPIR-V binary to MSL.
 pub fn mslFromSpv(alloc: Allocator, spv: []const u8) ![:0]const u8 {
+    return compileMsl(alloc, spv, false);
+}
+
+fn compileMsl(alloc: Allocator, spv: []const u8, comptime fetch: bool) ![:0]const u8 {
     const c = spvcross.c;
-    return try spvCross(alloc, spvcross.c.SPVC_BACKEND_MSL, spv, (struct {
+    return try spvCross(alloc, c.SPVC_BACKEND_MSL, spv, (struct {
         fn setOptions(options: c.spvc_compiler_options) error{SpvcFailed}!void {
+            if (fetch) {
+                // macOS framebuffer fetch requires Metal 2.3.
+                if (c.spvc_compiler_options_set_uint(options, c.SPVC_COMPILER_OPTION_MSL_VERSION, 20300) != c.SPVC_SUCCESS or
+                    c.spvc_compiler_options_set_bool(options, c.SPVC_COMPILER_OPTION_MSL_FRAMEBUFFER_FETCH_SUBPASS, c.SPVC_TRUE) != c.SPVC_SUCCESS)
+                    return error.SpvcFailed;
+            }
             // We enable decoration binding, because we need this
             // to properly locate the uniform block to index 1.
             if (c.spvc_compiler_options_set_bool(
@@ -824,4 +852,26 @@ test "findDurationConstant variations" {
 
     // Too large (>= 60s)
     try testing.expectEqual(@as(?f32, null), findDurationConstant("DURATION = 100.0;"));
+}
+
+test "shadertoy cursor-local fetch reads the attachment without sampling a texture" {
+    const alloc = std.testing.allocator;
+    var src: std.Io.Writer.Allocating = .init(alloc);
+    defer src.deinit();
+    try writeShader(&src.writer,
+        \\void mainImage(out vec4 color, in vec2 p) {
+        \\    color = ROOTSHELL_CURSOR_PIXEL * iCurrentCursorColor;
+        \\}
+    , true);
+    try src.writer.writeByte(0);
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try spirvFromGlsl(&buf.writer, null, src.written()[0 .. src.written().len - 1 :0]);
+    var spv: std.array_list.Aligned(u8, .of(u32)) = .empty;
+    defer spv.deinit(alloc);
+    try spv.appendSlice(alloc, buf.written());
+    const msl = try compileMsl(alloc, spv.items, true);
+    defer alloc.free(msl);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "cursorInput [[color(0)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "[[texture(") == null);
 }

@@ -15,6 +15,7 @@ const Surface = @import("../Surface.zig");
 const link = @import("link.zig");
 const redactpkg = @import("redact.zig");
 const perfpkg = @import("perf.zig");
+const local_cursor = @import("cursor_local.zig");
 const damagepkg = @import("damage.zig");
 const contrast = @import("contrast.zig");
 const cursor_shape = @import("cursor_shape.zig");
@@ -87,11 +88,27 @@ const CustomShaderWakeMode = enum {
     watchdog,
 };
 
-fn cursorEffectNeedsPass(effect: shadertoy.CursorEffect, scrolling: bool, animating: bool) bool {
+/// Metal and OpenGL can return just the base pipelines after a post shader
+/// fails to compile. Only activate a chain that can write the final target.
+fn activeShaders(loaded: []const shadertoy.LoadedShader, pipeline_count: usize) ![]const shadertoy.LoadedShader {
+    if (pipeline_count == loaded.len) return loaded;
+    if (loaded.len == 1 and loaded[0].metadata.cursor_local != null) return error.CursorFetchUnavailable;
+    return &.{};
+}
+
+/// A blink temporarily removes the glyph, but the terminal cursor still
+/// exists. DECTCEM reset (e.g. Helix's software cursor) ends its lifetime.
+fn cursorEffectScreen(state: *const terminal.RenderState, preedit: bool) ?terminal.ScreenSet.Key {
+    if (preedit or state.cursor.viewport == null) return null;
+    if (!state.cursor.visible and !state.cursor.password_input) return null;
+    return state.screen;
+}
+
+fn cursorEffectNeedsPass(effect: shadertoy.CursorEffect, suppressed: bool, animating: bool) bool {
     return switch (effect) {
         .none => true, // Unmarked shaders and chains always run.
-        .trail => !scrolling and animating,
-        .overlay => !scrolling,
+        .trail => !suppressed and animating,
+        .overlay => !suppressed,
     };
 }
 
@@ -403,8 +420,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
 
+        /// Includes cursor effects in a chain with other custom shaders.
+        has_cursor_shader: bool = false,
+        cursor_effect_screen: ?terminal.ScreenSet.Key = null,
+
         /// Only a standalone cursor effect may bypass post-processing.
         cursor_effect: shadertoy.CursorEffect = .none,
+        cursor_local: ?local_cursor.Kind = null,
 
         /// Maximum cursor animation duration across all loaded shaders (seconds).
         /// null means continuous animation is required (no finite duration).
@@ -553,6 +575,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// Custom shader state, this is null if we have no custom shaders.
             custom_shader_state: ?CustomShaderState = null,
+            // Framebuffer fetch needs only the uniforms, no scratch textures.
+            cursor_uniforms: ?CustomShaderState.UniformBuffer = null,
 
             /// ROOTSHELL-DAMAGE: rows changed since `target` was last drawn,
             /// and the uniforms it was drawn with. A new target needs it all.
@@ -638,6 +662,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.color.deinit();
                 self.bg_image_buffer.deinit();
                 if (self.custom_shader_state) |*state| state.deinit();
+                if (self.cursor_uniforms) |*buf| buf.deinit();
             }
 
             pub fn resize(
@@ -1129,6 +1154,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         }
 
         fn initShaders(self: *Self) !void {
+            const fetch = @hasDecl(GraphicsAPI, "supportsCursorFetch") and self.api.supportsCursorFetch();
+            self.loadShaders(fetch) catch |err| {
+                if (!fetch) return err;
+                log.warn("cursor framebuffer fetch unavailable, retrying with texture err={}", .{err});
+                try self.loadShaders(false);
+            };
+        }
+
+        fn loadShaders(self: *Self, allow_fetch: bool) !void {
             var arena = ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
@@ -1138,29 +1172,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 arena_alloc,
                 self.config.custom_shaders,
                 GraphicsAPI.custom_shader_target,
+                allow_fetch,
             ) catch |err| err: {
+                if (allow_fetch) return err;
                 log.warn("error loading custom shaders err={}", .{err});
                 break :err &.{};
             };
-
-            const has_custom_shaders = loaded_shaders.len > 0;
-
-            // Compute aggregate animation properties from shader metadata
-            var max_duration: ?f32 = null;
-            var has_continuous = false;
-
-            for (loaded_shaders) |shader| {
-                if (shader.metadata.is_continuous) {
-                    has_continuous = true;
-                }
-                if (shader.metadata.cursor_animation_duration) |dur| {
-                    if (max_duration) |existing| {
-                        max_duration = @max(existing, dur);
-                    } else {
-                        max_duration = dur;
-                    }
-                }
-            }
 
             // Extract just the shader sources for pipeline initialization
             var shader_sources = try arena_alloc.alloc([:0]const u8, loaded_shaders.len);
@@ -1174,9 +1191,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             );
             errdefer shaders.deinit(self.alloc);
 
+            const active = try activeShaders(loaded_shaders, shaders.post_pipelines.len);
+            const has_custom_shaders = active.len > 0;
+            const single = if (active.len == 1) active[0].metadata else null;
+
+            // Compute aggregate animation properties from shader metadata
+            var max_duration: ?f32 = null;
+            var has_continuous = false;
+
+            var has_cursor_shader = false;
+            for (active) |shader| {
+                if (shader.metadata.cursor_effect != .none) has_cursor_shader = true;
+                if (shader.metadata.is_continuous) {
+                    has_continuous = true;
+                }
+                if (shader.metadata.cursor_animation_duration) |dur| {
+                    if (max_duration) |existing| {
+                        max_duration = @max(existing, dur);
+                    } else {
+                        max_duration = dur;
+                    }
+                }
+            }
+
             self.shaders = shaders;
+            self.cursor_local = if (single) |meta| meta.cursor_local else null;
             self.has_custom_shaders = has_custom_shaders;
-            self.cursor_effect = if (loaded_shaders.len == 1) loaded_shaders[0].metadata.cursor_effect else .none;
+            self.has_cursor_shader = has_cursor_shader;
+            self.cursor_effect = if (single) |meta| meta.cursor_effect else .none;
             self.cursor_animation_duration = max_duration;
             self.has_continuous_shader = has_continuous;
             self.cursor_animation_active = false;
@@ -2547,7 +2589,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     log.warn("error updating overlay images err={}", .{err});
                 };
 
-                // Update custom shader uniforms that depend on terminal state.
+                // Snapshot cursor visibility with the cells under draw_mutex.
+                // A mode-only update can hide the cursor without dirtying a row.
+                const screen = cursorEffectScreen(&self.terminal_state, critical.preedit != null);
+                if (self.has_cursor_shader and self.cursor_effect_screen != screen) {
+                    // Never draw a trail across terminal screens or a hidden interval.
+                    self.custom_shader_uniforms.current_cursor = @splat(0);
+                    self.resetCursorTrail();
+                }
+                self.cursor_effect_screen = screen;
                 self.updateCustomShaderUniformsFromState();
             }
 
@@ -2697,7 +2747,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (!needs_redraw) {
                 // ROOTSHELL-PERF: a skipped frame claims the screen is current.
                 if (skipped and perfpkg.flags().verify) {
-                    self.verifyAgainstFullRedraw(&swap_chain.frames[swap_chain.frame_index].target);
+                    self.verifyAgainstFullRedraw(&swap_chain.frames[swap_chain.frame_index].target, null);
                 }
 
                 // Ask our caller to resync the display link once the draw
@@ -2793,7 +2843,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // If we have custom shaders, make sure we have the
             // custom shader state in our frame state, otherwise
             // if we have a state but don't need it we remove it.
-            if (self.has_custom_shaders) {
+            if (self.cursor_local == null) {
+                if (frame.cursor_uniforms) |*buf| buf.deinit();
+                frame.cursor_uniforms = null;
+            }
+            if (self.has_custom_shaders and self.cursor_local == null) {
                 if (frame.custom_shader_state == null) {
                     frame.custom_shader_state = try .init(self.api);
                     try frame.custom_shader_state.?.resize(
@@ -2843,29 +2897,48 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // Keep the scratch textures for the next move, but draw straight
             // into the target whenever the effect has nothing to contribute.
-            const shader_state: ?*CustomShaderState = if (self.has_custom_shaders and
+            const needs_shader = self.has_custom_shaders and
                 cursorEffectNeedsPass(
                     self.cursor_effect,
-                    scrolling or self.inactiveCursorHidden(),
+                    scrolling or self.cursor_effect_screen == null or self.inactiveCursorHidden(),
                     self.cursor_animation_active,
-                ))
+                );
+            const shader_state: ?*CustomShaderState = if (needs_shader and self.cursor_local == null)
                 &frame.custom_shader_state.?
             else
                 null;
+            const cursor_bounds: ?local_cursor.Bounds = bounds: {
+                const kind = self.cursor_local orelse break :bounds null;
+                if (!needs_shader or self.shaders.post_pipelines.len != 1) break :bounds null;
+                const u = &self.custom_shader_uniforms;
+                // The final cleanup frame is still pending at expiry, but
+                // the arc has already faded to the stationary cursor tint.
+                const animating = self.cursor_animation_active and
+                    u.time - u.cursor_change_time < (self.cursor_animation_duration orelse 0);
+                const clip = kind.bounds(u.current_cursor, u.previous_cursor, surface_size.width, surface_size.height, animating) orelse break :bounds null;
+                if (frame.cursor_uniforms == null)
+                    frame.cursor_uniforms = try .init(self.api.uniformBufferOptions(), 1);
+                try frame.cursor_uniforms.?.sync(&.{u.*});
+                break :bounds clip;
+            };
 
             // Setup our frame data
             const fg_count = try self.syncFrameData(frame);
 
             // ROOTSHELL-DAMAGE: fold what changed since the last frame into
             // every surface, then redraw only what this one is missing. A
-            // frame with images, a background image, an overlay or custom
-            // shaders always redraws in full, and so does the frame after.
+            // frame with images, a background image, an overlay or general
+            // post-processing always redraws in full, and so does the frame after.
             //
             // Checked again here: a frame can fail while this one waited for
             // its surface, and that surface may be the one it left undefined.
             if (self.damage_invalid.swap(false, .monotonic)) self.damage.markFull();
             for (&swap_chain.frames) |*f| f.damage.merge(&self.damage);
-            const layered = self.hasLayeredContent();
+            // Redraw the rows under this trail before compositing. Also keep
+            // its footprint on this swap-chain target until the target is
+            // reused, even if the next frame has no effect or a different one.
+            const layered = if (self.cursor_local != null) self.hasOtherLayers() else self.hasLayeredContent();
+            if (cursor_bounds) |clip| self.markCursorBounds(&frame.damage, clip);
             var span_buf: [damagepkg.max_spans]damagepkg.Span = undefined;
             const strips: ?[]const damagepkg.Span = strips: {
                 if (comptime !has_strips) break :strips null;
@@ -2876,6 +2949,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :strips frame.damage.spans(&span_buf);
             };
             frame.damage.clear();
+            if (cursor_bounds) |clip| self.markCursorBounds(&frame.damage, clip);
             frame.drawn_uniforms = self.uniforms;
             self.drawn_uniforms = self.uniforms;
             self.drawn_target_config = self.target_config_modified;
@@ -2902,9 +2976,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     perfpkg.Counters.add(&self.perf.frames_partial, @intFromBool(drawn.partial));
                     perfpkg.Counters.add(&self.perf.rows_drawn, drawn.rows);
                     perfpkg.Counters.add(&self.perf.pixels_drawn, drawn.pixels);
+                    if (cursor_bounds != null) {
+                        perfpkg.Counters.add(&self.perf.cursor_fetch_passes, 1);
+                    } else if (shader_state != null and self.cursor_effect != .none) {
+                        perfpkg.Counters.add(&self.perf.cursor_texture_passes, 1);
+                    }
 
                     // ROOTSHELL-PERF: the reference frame queues behind this one.
-                    if (perfpkg.flags().verify) self.verifyAgainstFullRedraw(&frame.target);
+                    if (perfpkg.flags().verify) self.verifyAgainstFullRedraw(&frame.target, if (cursor_bounds != null) frame else null);
                 }
                 self.cursor_animation_active = cursorAnimationPendingAfterFrame(
                     self.cursor_animation_active,
@@ -2923,6 +3002,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }});
                 defer pass.complete();
                 drawn = self.drawStrips(&pass, frame, spans);
+                if (cursor_bounds) |clip| self.drawLocalCursor(&pass, frame, clip);
                 break :drew true;
             } else false;
 
@@ -2937,6 +3017,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 defer pass.complete();
 
                 self.drawFullPass(&pass, frame, fg_count);
+                if (comptime has_strips) {
+                    if (cursor_bounds) |clip| self.drawLocalCursor(&pass, frame, clip);
+                }
             }
 
             // If we have custom shaders, then we render them.
@@ -2973,6 +3056,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             frame_encoded = true;
 
             return false;
+        }
+
+        fn markCursorBounds(self: *const Self, dirty: *damagepkg.Rows, clip: local_cursor.Bounds) void {
+            const top = @as(i64, self.size.padding.top) - @as(i64, @intFromFloat(self.uniforms.smooth_scroll_offset));
+            clip.mark(dirty, self.cells.size.rows, self.grid_metrics.cell_height, top);
+        }
+
+        /// Last step in the terminal pass. Read the pixel already in tile
+        /// memory, with the scissor replacing any previous strip scissor.
+        fn drawLocalCursor(self: *const Self, pass: *RenderPass, frame: *const FrameState, clip: local_cursor.Bounds) void {
+            pass.setScissor(clip.x, clip.y, clip.width, clip.height);
+            pass.step(.{
+                .pipeline = self.shaders.post_pipelines[0],
+                .uniforms = frame.cursor_uniforms.?.buffer,
+                .draw = .{ .type = .triangle, .vertex_count = 3 },
+            });
         }
 
         /// Copy the current cells, uniforms and font atlases into a frame's
@@ -3226,10 +3325,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// a spare target and compare it, byte for byte, with `shown`: the
         /// target just drawn in strips, or the one on screen when a frame
         /// was skipped. Caller holds draw_mutex and a presentation lease.
-        fn verifyAgainstFullRedraw(self: *Self, shown: *const Target) void {
+        fn verifyAgainstFullRedraw(self: *Self, shown: *const Target, cursor_frame: ?*const FrameState) void {
             if (comptime !@hasDecl(GraphicsAPI, "beginOffscreenFrame")) return;
-            // Shader output depends on time.
-            if (self.has_custom_shaders) return;
+            // Reuse the submitted cursor uniforms (including time). General
+            // post-processing chains still require separate scratch textures.
+            if (self.has_custom_shaders and self.cursor_local == null) return;
 
             const state: *FrameState = if (self.verify_state) |*v| v else state: {
                 self.verify_state = FrameState.init(self.api, false) catch return;
@@ -3252,6 +3352,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 }});
                 defer pass.complete();
                 self.drawFullPass(&pass, state, fg_count);
+                if (cursor_frame) |frame| self.drawLocalCursor(&pass, frame, .{
+                    .x = 0,
+                    .y = 0,
+                    .width = @intCast(shown.width),
+                    .height = @intCast(shown.height),
+                });
             }
             if (!offscreen.finish()) return;
 
@@ -3299,7 +3405,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Conservatively count overlays as layered even during scroll,
             // so the first frame afterwards restores the whole overlay.
             return (self.has_custom_shaders and cursorEffectNeedsPass(self.cursor_effect, false, self.cursor_animation_active)) or
-                self.overlay != null or
+                self.hasOtherLayers();
+        }
+
+        fn hasOtherLayers(self: *const Self) bool {
+            return self.overlay != null or
                 self.bg_image != null or
                 self.images.kitty_placements.items.len > 0 or
                 self.images.overlay_placements.items.len > 0;
@@ -3918,7 +4028,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // ROOTSHELL-CURSOR: effects must not outlive a cursor that the
             // inactive style hides, nor trail from where it was afterwards.
-            const cursor_hidden = self.inactiveCursorHidden();
+            const cursor_hidden = self.inactiveCursorHidden() or
+                (self.has_cursor_shader and self.cursor_effect_screen == null);
             const suppress_trail = cursor_hidden or (scrolling and self.cursor_effect != .none);
             if (self.cells.getCursorGlyph()) |cursor| {
                 const cursor_width: f32 = @floatFromInt(cursor.glyph_size[0]);
@@ -3993,7 +4104,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     uniforms.previous_cursor = uniforms.current_cursor;
                     uniforms.current_cursor = new_cursor;
                     const has_origin = uniforms.previous_cursor[3] > 0;
-                    if (!suppress_trail and has_origin and
+                    const visible_move = if (self.cursor_local) |kind| kind.animates(new_cursor, uniforms.previous_cursor) else true;
+                    if (!suppress_trail and has_origin and visible_move and
                         cursorAnimationMayStart(self.config.custom_shader_animation, self.focused))
                     {
                         uniforms.cursor_change_time = uniforms.time;
@@ -5585,6 +5697,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
     };
 }
 
+test "cursor effect follows terminal visibility and screen, independent of blinking" {
+    const expect = std.testing.expect;
+    var state: terminal.RenderState = .empty;
+    try expect(cursorEffectScreen(&state, false) == null);
+    state.cursor.viewport = .{ .x = 3, .y = 1, .wide_tail = false };
+    state.cursor.blinking = true;
+    try expect(cursorEffectScreen(&state, false) == .primary);
+    state.screen = .alternate;
+    state.cursor.visible = false;
+    try expect(cursorEffectScreen(&state, false) == null);
+    state.cursor.visible = true;
+    try expect(cursorEffectScreen(&state, false) == .alternate);
+    try expect(cursorEffectScreen(&state, true) == null);
+}
+
 test "cursor shader bypass during scroll and between moves" {
     const expect = std.testing.expect;
     try expect(cursorEffectNeedsPass(.none, true, false));
@@ -5655,4 +5782,22 @@ test "cursor shader tail survives focus loss until final submission" {
 
 test {
     _ = contrast;
+}
+
+test "cursor shader pipeline failure retries fetch then disables a failed texture chain" {
+    var shader: shadertoy.LoadedShader = .{
+        .source = "",
+        .metadata = .{
+            .cursor_animation_duration = 0.8,
+            .is_continuous = false,
+            .cursor_effect = .overlay,
+            .cursor_local = .arc,
+        },
+    };
+    try std.testing.expectError(error.CursorFetchUnavailable, activeShaders(&.{shader}, 0));
+    shader.metadata.cursor_local = null;
+    try std.testing.expectEqual(0, (try activeShaders(&.{shader}, 0)).len);
+    try std.testing.expectEqual(1, (try activeShaders(&.{shader}, 1)).len);
+    try std.testing.expectEqual(0, (try activeShaders(&.{ shader, shader }, 0)).len);
+    try std.testing.expectEqual(2, (try activeShaders(&.{ shader, shader }, 2)).len);
 }

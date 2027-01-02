@@ -1468,6 +1468,10 @@ typedef struct {
 } ghostty_render_stats_s;
 GHOSTTY_API void ghostty_surface_render_stats(ghostty_surface_t,
                                               ghostty_render_stats_s*);
+// Committed standalone cursor draws by backend. Cumulative, any thread.
+GHOSTTY_API void ghostty_surface_cursor_passes(ghostty_surface_t,
+                                               uint64_t* fetch,
+                                               uint64_t* texture);
 // Process-wide renderer debug switches, bench only. Bits: 1 redraw even when
 // nothing changed, 2 always redraw the whole target, 4 old display link
 // start rule, 8 draw on every output wake, 16 verify frames against a full

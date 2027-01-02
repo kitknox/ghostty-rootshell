@@ -2579,6 +2579,13 @@ pub const CAPI = struct {
         out.wakes_coalesced += surface.core_surface.renderer_state.output_wakes_suppressed.load(.monotonic);
     }
 
+    /// Separate from the fixed-size render stats ABI for older bench clients.
+    export fn ghostty_surface_cursor_passes(surface: *Surface, fetch: *u64, texture: *u64) void {
+        const perf = &surface.core_surface.renderer.perf;
+        fetch.* = perf.cursor_fetch_passes.load(.monotonic);
+        texture.* = perf.cursor_texture_passes.load(.monotonic);
+    }
+
     /// ROOTSHELL-PERF: process-wide renderer debug switches (bench only).
     export fn ghostty_render_debug_set_flags(flags: u32) void {
         renderer.perf.setFlags(flags);

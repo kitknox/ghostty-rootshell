@@ -17,6 +17,9 @@ pub const Counters = struct {
     frames_partial: Counter = .init(0),
     /// Draw requests dropped because no pixel would have changed.
     frames_skipped: Counter = .init(0),
+    /// Committed standalone cursor passes, excluding verification draws.
+    cursor_fetch_passes: Counter = .init(0),
+    cursor_texture_passes: Counter = .init(0),
     /// Grid rows and target pixels covered by the committed frames.
     rows_drawn: Counter = .init(0),
     pixels_drawn: Counter = .init(0),
